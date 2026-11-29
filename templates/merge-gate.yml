@@ -1,7 +1,7 @@
 # The merge gate: a finalized pull request stays in draft until its CI is green, Copilot has reviewed
-# it and no review thread is open — and Copilot out of credits never blocks it: the Lovable relay
-# reviews in its place where its two secrets are set. Contract, inputs and costs:
-# https://github.com/svassaux/merge-gate
+# it and no review thread is open. Copilot out of credits never keeps it waiting: the Lovable relay
+# reviews in its place where its two secrets are set, and a head neither could review is marked ready
+# with its status in failure. Contract, inputs and costs: https://github.com/svassaux/merge-gate
 # Copy this file as .github/workflows/merge-gate.yml and adapt the marked line (# ADAPT) only. The job
 # itself lives once in svassaux/merge-gate (.github/workflows/gate.yml); GitHub requires the triggers
 # to stay here.

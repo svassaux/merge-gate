@@ -76,7 +76,10 @@ export function noteBody(head: string, reason: Unreviewed, quota: Quota | null, 
     `**Pas de revue Copilot sur \`${head.slice(0, 7)}\`** : ${REASONS[reason]}${reset}.`,
     ...(lovable ? ['', `**Ni de relecture Lovable** : ${LOVABLE_REASONS[lovable]}.`] : []),
     '',
-    'La porte ouvre la PR sans cette revue dès que la CI est verte et qu’aucun fil n’est ouvert. La relecture de ce commit reste à faire.',
+    'Dès que la CI est verte et qu’aucun fil n’est ouvert, la porte passe la PR en prête, mais avec son statut merge-gate en échec : là où la protection de branche exige ce statut, la fusion est refusée sans dérogation d’un administrateur.',
+    '',
+    'Ce commit reste à relire. Un nouveau commit relance la tentative de revue, sauf quand une demande Copilot reste en file sans réponse : seul le relais Lovable, là où il est installé, retente alors.' +
+      (reason === 'timeout' ? ' Si la revue Copilot arrive malgré tout, relancer le workflow merge-gate sur cette PR : rien de ce que fait Copilot ne réveille la porte.' : ''),
   ].join('\n');
 }
 

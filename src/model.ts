@@ -21,7 +21,7 @@ export const LOVABLE_MARK = '<!-- merge-gate:lovable-review';
 /** One repository variable per pull request waiting on Copilot; the scheduled sweep runs only while one exists. */
 export const AWAIT_PREFIX = 'MERGE_GATE_AWAIT_';
 
-/** A review queued this long without being submitted will not come: the gate opens without it. */
+/** A review queued this long without being submitted will not come: the gate opens without it, its status in failure. */
 export const COPILOT_TIMEOUT_MIN = 20;
 /** With `first-review: ruleset`, how long the ruleset gets to request the first review itself. */
 export const RULESET_GRACE_MIN = 5;
