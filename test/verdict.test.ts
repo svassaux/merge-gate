@@ -260,13 +260,13 @@ describe('decision', () => {
     assert.equal(run(held(), null).request, true);
   });
 
-  it('opens without a review when the credits are exhausted — and says so', () => {
+  it('opens without a review when the credits are exhausted — its status in failure, so a branch protection refuses the merge', () => {
     const plan = run(held(), QUOTA_OUT);
     assert.equal(plan.request, false);
     assert.equal(plan.kind, 'open');
+    assert.deepEqual([plan.draft, plan.label], ['to-ready', 'remove'], 'ready all the same: the gate never waits on Copilot for ever');
     assert.equal(plan.note?.reason, 'quota');
-    assert.equal(plan.status?.state, 'success');
-    assert.match(plan.status?.description ?? '', /NON relue par Copilot : crédits Copilot épuisés/);
+    assert.deepEqual(plan.status, { state: 'failure', description: 'NON relue par Copilot : crédits Copilot épuisés' });
   });
 
   it('records the exhausted credits at once, while it still waits for the CI', () => {
@@ -275,9 +275,10 @@ describe('decision', () => {
     assert.match(plan.status?.description ?? '', /sans revue Copilot \(crédits Copilot épuisés\)/);
   });
 
-  it('opens after a review queued for 20 minutes, and records it', () => {
+  it('opens after a review queued for 20 minutes, and records it — its status in failure', () => {
     const plan = run(held({ copilotQueued: true, copilotRequestedAt: ago(25) }));
-    assert.deepEqual([plan.kind, plan.note?.reason], ['open', 'timeout']);
+    assert.deepEqual([plan.kind, plan.note?.reason, plan.status?.state], ['open', 'timeout', 'failure']);
+    assert.match(plan.status?.description ?? '', /^NON relue par Copilot : /);
   });
 
   it('opens on an ignored request', () => {
@@ -343,7 +344,8 @@ describe('the Lovable relay in Copilot’s place', () => {
     const plan = run(s, QUOTA_OVERAGE, cfg, true);
     assert.equal(plan.kind, 'open');
     assert.equal(plan.note, null, 'the note already says so');
-    assert.match(plan.status?.description ?? '', /NON relue par Copilot : .* · ni par Lovable : crédits Lovable épuisés/);
+    assert.equal(plan.status?.state, 'failure');
+    assert.match(plan.status?.description ?? '', /^NON relue par Copilot : .* · ni par Lovable : crédits Lovable épuisés$/);
   });
 
   it('counts the relay’s review as the pull request’s one review', () => {

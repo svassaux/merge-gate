@@ -1134,9 +1134,11 @@ function decide(s, ci, review, quota, lovable = false, relayFree = true) {
       note,
       awaiting: false,
       review: r,
+      // A head nobody reviewed is ready all the same — the gate never waits on Copilot for ever — but its
+      // status says no: where branch protection requires it, only an administrator's override merges it.
       status: r.kind === "unreviewed" ? {
-        state: "success",
-        description: clip(`Pr\xEAte \u2014 NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` \xB7 ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ""}`)
+        state: "failure",
+        description: clip(`NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` \xB7 ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ""}`)
       } : r.by === "lovable" ? { state: "success", description: "Pr\xEAte \u2014 CI verte, relue par Lovable \xE0 la place de Copilot, aucun fil ouvert" } : { state: "success", description: "Pr\xEAte \u2014 CI verte, relue par Copilot, aucun fil ouvert" }
     };
   }
@@ -1208,7 +1210,9 @@ function noteBody(head, reason, quota, lovable = null) {
     `**Pas de revue Copilot sur \`${head.slice(0, 7)}\`** : ${REASONS[reason]}${reset}.`,
     ...lovable ? ["", `**Ni de relecture Lovable** : ${LOVABLE_REASONS[lovable]}.`] : [],
     "",
-    "La porte ouvre la PR sans cette revue d\xE8s que la CI est verte et qu\u2019aucun fil n\u2019est ouvert. La relecture de ce commit reste \xE0 faire."
+    "D\xE8s que la CI est verte et qu\u2019aucun fil n\u2019est ouvert, la porte passe la PR en pr\xEAte, mais avec son statut merge-gate en \xE9chec : l\xE0 o\xF9 la protection de branche exige ce statut, la fusion est refus\xE9e sans d\xE9rogation d\u2019un administrateur.",
+    "",
+    "Ce commit reste \xE0 relire. Un nouveau commit relance la tentative de revue, sauf quand une demande Copilot reste en file sans r\xE9ponse : seul le relais Lovable, l\xE0 o\xF9 il est install\xE9, retente alors." + (reason === "timeout" ? " Si la revue Copilot arrive malgr\xE9 tout, relancer le workflow merge-gate sur cette PR : rien de ce que fait Copilot ne r\xE9veille la porte." : "")
   ].join("\n");
 }
 async function setStatus(gh, sha, status, runUrl) {

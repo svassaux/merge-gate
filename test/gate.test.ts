@@ -181,25 +181,25 @@ describe('acting on a pull request', () => {
     assert.ok(gh.calls.includes('POST /statuses/' + pr.headRefOid + ' success'));
   });
 
-  it('opens without the review when Copilot never queues the request — and leaves a note', async () => {
+  it('opens without the review when Copilot never queues the request — a note, and its status in failure', async () => {
     const gh = new FakeGitHub(unreviewed());
     gh.queueAfterRequest = false;
     const line = await gate(gh);
     assert.deepEqual(gh.calls, [
       ASK,
       'addComment',
-      'POST /statuses/' + gh.pr.headRefOid + ' success',
+      'POST /statuses/' + gh.pr.headRefOid + ' failure',
       'DELETE /actions/variables/MERGE_GATE_AWAIT_77',
     ]);
     assert.match(line, /demande ignorée → open/);
   });
 
-  it('asks nothing when the credits are exhausted, and opens with a note', async () => {
+  it('asks nothing when the credits are exhausted, and opens with a note and its status in failure', async () => {
     const gh = new FakeGitHub(unreviewed());
     gh.quota = { quota_snapshots: { premium_interactions: { has_quota: false, remaining: 0 } } };
     const line = await gate(gh);
     assert.ok(!gh.calls.includes(ASK));
-    assert.deepEqual(gh.calls.slice(0, 2), ['addComment', 'POST /statuses/' + gh.pr.headRefOid + ' success']);
+    assert.deepEqual(gh.calls.slice(0, 2), ['addComment', 'POST /statuses/' + gh.pr.headRefOid + ' failure']);
     // No allowance to report, so the line says nothing about one: printing `(overage null)` would
     // put a number-shaped hole in the only trace of what the gate decided.
     assert.doesNotMatch(line, /overage/);
@@ -261,7 +261,7 @@ describe('acting on a pull request', () => {
     assert.match(stale.note, /reason=ignored/);
   });
 
-  it('opens with a note when GitHub refuses the request, whether it answers 422 or another client error', async () => {
+  it('opens with a note and its status in failure when GitHub refuses the request, whether it answers 422 or another client error', async () => {
     // Neither refusal was ever recorded: the failure_reason of a refusal for want of credits is made
     // up, and 403 stands for any client error the real client throws on.
     for (const [answer, expected] of [
@@ -273,6 +273,7 @@ describe('acting on a pull request', () => {
       assert.match(await gate(gh), expected);
       assert.match(gh.note, /reason=refused/);
       assert.match(gh.note, /demande refusée par GitHub/);
+      assert.equal(gh.calls.filter((c) => c.startsWith('POST /statuses/')).at(-1), 'POST /statuses/' + gh.pr.headRefOid + ' failure');
     }
   });
 
@@ -351,6 +352,21 @@ describe('acting on a pull request', () => {
       context: 'merge-gate',
       state: 'SUCCESS',
       description: 'Prête — CI verte, relue par Copilot, aucun fil ouvert',
+      createdAt: '2026-10-02T10:00:00Z',
+    });
+    const gh = new FakeGitHub(pr);
+    await gate(gh);
+    assert.deepEqual(gh.calls, ['DELETE /actions/variables/MERGE_GATE_AWAIT_77']);
+  });
+
+  it('leaves a head it opened unreviewed as it is: its own failure neither holds the pull request again nor is rewritten', async () => {
+    const pr = unreviewed();
+    pr.comments.nodes.push({ id: 'IC_note', body: noteBody(pr.headRefOid, 'quota', null) });
+    pr.commits.nodes[0]!.commit.statusCheckRollup!.contexts.nodes.push({
+      __typename: 'StatusContext',
+      context: 'merge-gate',
+      state: 'FAILURE',
+      description: 'NON relue par Copilot : crédits Copilot épuisés',
       createdAt: '2026-10-02T10:00:00Z',
     });
     const gh = new FakeGitHub(pr);
@@ -458,7 +474,8 @@ describe('the Lovable relay in Copilot’s place', () => {
     assert.equal(gh.review, null);
     assert.match(gh.note, /reason=overage lovable=credits -->/);
     assert.match(gh.note, /Ni de relecture Lovable\*\* : crédits Lovable épuisés/);
-    assert.equal(gh.statuses.at(-1), 'Prête — NON relue par Copilot : crédits Copilot inclus épuisés, dépassement payant évité · ni par Lovable : crédits Lovable épuisés');
+    assert.equal(gh.statuses.at(-1), 'NON relue par Copilot : crédits Copilot inclus épuisés, dépassement payant évité · ni par Lovable : crédits Lovable épuisés');
+    assert.equal(gh.calls.filter((c) => c.startsWith('POST /statuses/')).at(-1), 'POST /statuses/' + gh.pr.headRefOid + ' failure');
     assert.match(line, /relecture Lovable impossible \(credits\)/);
   });
 
@@ -612,7 +629,8 @@ describe('the Lovable relay in Copilot’s place', () => {
     const line = await withRelay(gh, fakeRelay([]));
     assert.ok(gh.calls.includes('POST /pulls/77/reviews'));
     assert.match(gh.note, /reason=overage lovable=unavailable -->/);
-    assert.match(gh.statuses.at(-1) ?? '', /^Prête — NON relue par Copilot : .* · ni par Lovable/);
+    assert.match(gh.statuses.at(-1) ?? '', /^NON relue par Copilot : .* · ni par Lovable/);
+    assert.equal(gh.calls.filter((c) => c.startsWith('POST /statuses/')).at(-1), 'POST /statuses/' + gh.pr.headRefOid + ' failure');
     assert.equal(gh.calls.at(-1), 'DELETE /actions/variables/MERGE_GATE_AWAIT_77');
     assert.match(line, /relecture Lovable en échec : POST \/pulls\/77\/reviews: 422/);
   });

@@ -29,7 +29,10 @@ export type Review =
   | { kind: 'waiting' }
   /** `first-review: ruleset` — the ruleset still has time to request the first review. */
   | { kind: 'grace' }
-  /** Copilot cannot review this head, nor the relay when `lovable` is set: the gate opens without a review, and says so. */
+  /**
+   * Copilot cannot review this head, nor the relay when `lovable` is set: the gate marks the pull request
+   * ready without a review, its status in failure, so that a branch protection requiring it refuses the merge.
+   */
   | { kind: 'unreviewed'; reason: Unreviewed; lovable: LovableFailure | null }
   /** Copilot cannot review this head and the Lovable relay will, once the CI is not red and no thread is open. */
   | { kind: 'lovable'; reason: Unreviewed }
@@ -234,11 +237,13 @@ export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null,
       note,
       awaiting: false,
       review: r,
+      // A head nobody reviewed is ready all the same — the gate never waits on Copilot for ever — but its
+      // status says no: where branch protection requires it, only an administrator's override merges it.
       status:
         r.kind === 'unreviewed'
           ? {
-              state: 'success',
-              description: clip(`Prête — NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` · ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ''}`),
+              state: 'failure',
+              description: clip(`NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` · ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ''}`),
             }
           : r.by === 'lovable'
             ? { state: 'success', description: 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert' }

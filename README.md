@@ -5,10 +5,13 @@ the CI is green, Copilot has reviewed it, and no review thread is open. Then it 
 ready, which unlocks the Merge button. When Copilot is out of credits, or does not answer, the gate
 has the Lovable relay review the pull request in its place, on Lovable credits, where the repository
 hands it the relay's secrets ([The Lovable review](#the-lovable-review)); without them, or when the
-relay fails too, it opens the pull request without the review and says so: it never blocks on Copilot.
+relay fails too, it marks the pull request ready without the review, its `merge-gate` status in
+failure: it never waits on Copilot for ever, and where branch protection requires that status
+([Branch protection](#branch-protection)), a head nobody reviewed is not merged without an
+administrator's override.
 
 The same code serves every repository: the `svassaux` repositories call this public repository at
-`@v1`, and the FoodMeUp ones are to do the same, melba first (FoodMeUp/melba#150). A private
+`@v1`, and so does FoodMeUp/melba since FoodMeUp/melba#150. A private
 repository cannot call a workflow of another owner's private repository, hence public since
 2026-10-07; the history holds no credential.
 
@@ -47,7 +50,7 @@ repository cannot call a workflow of another owner's private repository, hence p
    - marks the pull request ready;
    - takes the label off;
    - publishes `merge-gate` as success.
-5. **Copilot unavailable never blocks.**
+5. **Copilot unavailable never keeps the pull request waiting.**
    - The gate reads the quota before asking, and asks nothing once the credits are gone. Gone means
      both allowances: past the included entitlement `remaining` goes negative, but where overage is
      permitted GitHub bills against a second allowance and Copilot is expected to keep answering — so
@@ -60,22 +63,48 @@ repository cannot call a workflow of another owner's private repository, hence p
    - A request GitHub refuses (a client error: no credits, ineligible repository or account) yields no
      review; an outage fails the run, and the next one asks again. A request it accepts, or one
      already pending, must show up in Copilot's queue within 20 s, or it was dropped.
-   - A review still queued after 20 minutes will not come.
+   - A review still queued after 20 minutes will not come. Should it land after all, dispatch the
+     gate on the pull request: nothing Copilot does wakes it, and the sweep no longer visits a pull
+     request it opened.
 
-   In all three cases the pull request opens without the review. One comment on the pull request
-   records which head went unreviewed and why. The success status says "NON relue par Copilot".
+   In all three cases the pull request is marked ready without the review, and `merge-gate` is
+   published as failure, "NON relue par Copilot : …": a repository whose branch protection requires
+   the status refuses the merge, one without shows it red. One comment on the pull request records
+   which head went unreviewed and why.
    - **Where the relay's secrets are set**, none of these opens the pull request: the relay reviews
      it — in that run, or in a later one when the run had it review another pull request already —
      and the gate opens it on that review's verdict. The quota then counts as gone
      as soon as the included entitlement is: the relay's credits are already paid for, Copilot's
      overage is billed. Only when the relay fails too (no Lovable credit, token refused, no answer,
      a review GitHub refuses), or stops halfway, does the pull request open unreviewed, and the comment
-     and the status name both reasons.
+     and the failure status name both reasons.
 6. **One status, `merge-gate`**, on the head:
-   - `success`: the pull request may be merged;
+   - `success`: the pull request may be merged: its one review is in (Copilot's or the relay's), the
+     CI is green and no thread is open;
    - `pending`: the gate waits on the CI or on Copilot, or the relay is reviewing ("Lovable relit");
-   - `failure`: the author must act, because the CI is red or a thread is open.
+   - `failure`: the author must act, because the CI is red or a thread is open ("Gardée en
+     brouillon"); or nobody could review the head ("NON relue par Copilot", the pull request ready
+     all the same): merging it is then a decision, an administrator's where branch protection
+     requires the status; or the gate's own run failed ("La porte n’a pas pu agir"): a dispatch
+     runs it again.
 7. **Taking the label off** hands the pull request back to its author.
+
+## Branch protection
+
+The draft keeps the Merge button disabled only while the gate holds the pull request. Where the
+repository's plan allows branch protection, require the `merge-gate` status on the default branch,
+beside the CI's own checks, with no approval and administrators not enforced: the gate's success is
+then the merge permission, a reviewed pull request merges without anyone ticking "bypass", and a
+head nobody reviewed cannot be merged without an administrator's override, which enforcing
+administrators would rule out. FoodMeUp/melba does so since 2026-11-29: `ci-status` and
+`merge-gate` required, conversations resolved, administrators not enforced. The private repositories
+of a free account (garmlink, filterwise, loudwear) cannot have branch protection: there the draft is
+the lock, and the failure status a warning.
+
+A pull request the gate never runs on carries no `merge-gate` status: one a workflow opens with the
+`GITHUB_TOKEN`, whose events start no workflow, such as melba's weekly snapshot refresh. It needs
+that override, or a dispatch of the gate on it (its `pr` input), which takes it in hand like a pull
+request handed over.
 
 ## Wake-ups
 
@@ -148,7 +177,7 @@ reviews again; a review or a file list GitHub refuses, or lists in part (it stop
 counts as the relay's failure. On the relay's side, a call that fails costs that call alone: the
 review goes on with the others and names the files none could read, a search answered off its format
 counts as failed, and a relay that answers no search at all is its failure — never a hold, as
-a Lovable outage must not block merges. A 402 (no Lovable credit) or a refused token stops the
+a Lovable outage must not keep the pull request waiting. A 402 (no Lovable credit) or a refused token stops the
 review at once: what it had found is posted for information, without the mark, and the pull request
 opens unreviewed as above.
 
