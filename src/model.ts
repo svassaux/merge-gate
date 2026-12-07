@@ -18,6 +18,8 @@ export const COPILOT_WORKFLOW = 'Copilot';
 export const NOTE_MARK = '<!-- merge-gate:unreviewed';
 /** Opens the body of the review the gate had the Lovable relay write: a pull request has at most one. */
 export const LOVABLE_MARK = '<!-- merge-gate:lovable-review';
+/** Marks the app's comment recording a relay failure on a head. */
+export const APP_FAILED_MARK = '<!-- lovable-reviewer:failed';
 /** One repository variable per pull request waiting on Copilot; the scheduled sweep runs only while one exists. */
 export const AWAIT_PREFIX = 'MERGE_GATE_AWAIT_';
 
@@ -85,6 +87,8 @@ export interface Snapshot {
   copilotReviews: CopilotReview[];
   /** The review the gate had the Lovable relay write, standing for Copilot's one review. */
   lovableReview: { commit: string; submittedAt: string } | null;
+  /** The app's last relay failure on this head. */
+  appFailure: LovableFailure | null;
   unresolvedThreads: number;
   checks: Check[];
   /** The gate's own status on the head, with when it was written: GitHub keeps the last one. */
@@ -102,6 +106,11 @@ export interface Config {
   ownWorkflow: string;
   /** The Lovable relay is configured: it reviews when Copilot cannot, and Copilot's paid overage is left alone. */
   lovable: boolean;
+  /**
+   * The GitHub App that posts the relay's review in Copilot's place (its slug, e.g. lovable-reviewer),
+   * outside GitHub Actions. Empty: the gate has the relay review itself, posted as the gate token's owner.
+   */
+  reviewerApp: string;
 }
 
 export interface Quota {

@@ -1,0 +1,9 @@
+{
+  "name": "merge-gate-railway-config",
+  "private": true,
+  "description": "Railway settings as code (railway.ts) — the SDK the CLI evaluates it with.",
+  "packageManager": "pnpm@10.14.0",
+  "devDependencies": {
+    "railway": "3.20.3"
+  }
+}

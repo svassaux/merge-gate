@@ -1,0 +1,321 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { AppAuth } from './app-auth.ts';
+import { GitHub, HttpError } from './github.ts';
+import { APP_FAILED_MARK, COPILOT_LOGIN, LABEL, type LovableFailure, type Quota } from './model.ts';
+import { LovableRelay } from './relay.ts';
+import { reviewWithLovable } from './review.ts';
+import { RELAY_LABEL, shouldReview, type PrFacts, type Rules } from './reviewer.ts';
+import { readQuota } from './snapshot.ts';
+
+function required(name: string): string {
+  const value = process.env[name];
+  if (!value?.trim()) {
+    console.error(`Missing required environment variable: ${name}`);
+    process.exit(1);
+  }
+  return value;
+}
+
+function setting(name: string, fallback: number, minimum: number): number {
+  const value = process.env[name] === undefined ? fallback : Number(process.env[name]);
+  if (!Number.isFinite(value) || value < minimum) {
+    console.error(`Invalid environment variable: ${name}`);
+    process.exit(1);
+  }
+  return value;
+}
+
+const auth = new AppAuth(required('APP_ID'), required('APP_PRIVATE_KEY'));
+const secret = required('WEBHOOK_SECRET');
+const relayUrl = required('LOVABLE_RELAY_URL');
+const relayToken = required('LOVABLE_RELAY_TOKEN');
+const repos = [...new Set(required('REPOS').split(',').map((r) => r.trim().toLowerCase()))];
+if (repos.some((r) => !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(r))) {
+  console.error('Invalid REPOS: expected a comma-separated owner/name allowlist');
+  process.exit(1);
+}
+const port = setting('PORT', 8080, 1);
+if (!Number.isInteger(port) || port > 65535) {
+  console.error('Invalid PORT: expected an integer from 1 to 65535');
+  process.exit(1);
+}
+const sweepMs = setting('SWEEP_MIN', 5, 0.001) * 60_000;
+const neverRequestedMin = setting('NEVER_REQUESTED_MIN', 60, 0);
+const requestedSilenceMin = setting('REQUESTED_SILENCE_MIN', 20, 0);
+const trustedRelayAuthors = (process.env['TRUSTED_RELAY_AUTHORS'] ?? 'svassaux').split(',').map((login) => login.trim()).filter(Boolean);
+const quotaToken = process.env['COPILOT_QUOTA_TOKEN'];
+const inFlight = new Set<string>();
+const unpostedFailures = new Map<string, LovableFailure>();
+let quota: Quota | null = null;
+let sweeping = false;
+let stopping = false;
+
+function logLine(key: string, message: string): void {
+  console.log(`${new Date().toISOString()} ${key} ${message.replace(/[\r\n]+/g, ' ')}`);
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function allowed(owner: string, repo: string): boolean {
+  return repos.includes(`${owner}/${repo}`.toLowerCase());
+}
+
+async function get<T>(gh: GitHub, path: string): Promise<T> {
+  const response = await gh.rest<T>('GET', path);
+  if (response.status < 200 || response.status >= 300) throw new Error(`GET ${path}: ${response.status}`);
+  return response.data;
+}
+
+async function pages<T>(gh: GitHub, path: string): Promise<T[]> {
+  const items: T[] = [];
+  for (let page = 1; ; page++) {
+    const batch = await get<T[]>(gh, `${path}&page=${page}`);
+    if (!Array.isArray(batch)) throw new Error(`GET ${path}: expected an array`);
+    items.push(...batch);
+    if (batch.length < 100) return items;
+  }
+}
+
+async function postFailure(gh: GitHub, number: number, head: string, failure: LovableFailure, log: (message: string) => void, key: string): Promise<void> {
+  try {
+    const path = gh.repoPath(`/issues/${number}/comments`);
+    const response = await gh.rest('POST', path, {
+      body: `${APP_FAILED_MARK} head=${head} failure=${failure} -->\n\nLa relecture Lovable a échoué sur cette version (${failure}) : la porte de fusion ouvre la PR sans relecture.`,
+    });
+    if (response.status < 200 || response.status >= 300) throw new Error(`POST ${path}: ${response.status}`);
+    unpostedFailures.delete(key);
+  } catch (error) {
+    unpostedFailures.set(key, failure);
+    log(`failure comment error: ${errorText(error)}`);
+  }
+}
+
+interface PullRequest {
+  number: number;
+  state: string;
+  draft: boolean;
+  created_at: string;
+  labels: { name: string }[];
+  head: { sha: string };
+}
+
+interface Review {
+  user: { login: string } | null;
+  body: string | null;
+}
+
+interface TimelineEvent {
+  event: string;
+  created_at?: string;
+  label?: { name: string };
+  requested_reviewer?: { login: string };
+}
+
+function latest(events: TimelineEvent[]): Date | null {
+  const times = events.map((e) => Date.parse(e.created_at ?? '')).filter(Number.isFinite);
+  return times.length ? new Date(Math.max(...times)) : null;
+}
+
+const MAX_BODY = 5 * 1024 * 1024;
+
+async function consider(owner: string, repo: string, number: number, force = false): Promise<void> {
+  // One key per PR whatever the casing: the sweep lists repositories lowercased, a webhook names them as GitHub spells them.
+  const key = `${owner}/${repo}#${number}`.toLowerCase();
+  if (stopping || !allowed(owner, repo)) return;
+  if (inFlight.has(key)) {
+    logLine(key, 'skipped: already in flight');
+    return;
+  }
+  inFlight.add(key);
+  const log = (message: string) => logLine(key, message);
+  try {
+    const gh = new GitHub(await auth.installationToken(owner, repo), owner, repo);
+    const pr = await get<PullRequest>(gh, gh.repoPath(`/pulls/${number}`));
+    if (pr.state !== 'open') {
+      log('skipped: pull request is not open');
+      return;
+    }
+    const head = pr.head.sha;
+    const headKey = `${key}@${head}`.toLowerCase();
+    const pendingFailure = unpostedFailures.get(headKey);
+    if (pendingFailure !== undefined) {
+      await postFailure(gh, number, head, pendingFailure, log, headKey);
+      log('skipped: failure comment pending, retried');
+      return;
+    }
+    const appLogin = await auth.appLogin();
+    const reviews = await pages<Review>(gh, gh.repoPath(`/pulls/${number}/reviews?per_page=100`));
+    const comments = await pages<Review>(gh, gh.repoPath(`/issues/${number}/comments?per_page=100`));
+    const timeline = await pages<TimelineEvent>(gh, gh.repoPath(`/issues/${number}/timeline?per_page=100`));
+    const finalizedAt = latest(timeline.filter((e) => e.event === 'ready_for_review' || (e.event === 'labeled' && e.label?.name === LABEL)));
+    const facts: PrFacts = {
+      draft: pr.draft,
+      labels: pr.labels.map((l) => l.name),
+      reviews: reviews.map((r) => ({ login: r.user?.login ?? '', body: r.body ?? '' })),
+      failedOnHead: comments.some((c) => c.user?.login === appLogin && (c.body ?? '').startsWith(`${APP_FAILED_MARK} head=${head} `)),
+      finalizedAt: finalizedAt ?? (pr.draft ? null : new Date(pr.created_at)),
+      copilotRequestedAt: latest(timeline.filter((e) => e.event === 'review_requested' && [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'].includes(e.requested_reviewer?.login ?? ''))),
+    };
+    const rules: Rules = { appLogin, trustedRelayAuthors, neverRequestedMin, requestedSilenceMin };
+    // A synthetic hand-over bypasses timing, but still runs the safety rules first.
+    const decision = shouldReview(force ? { ...facts, labels: [...facts.labels, RELAY_LABEL] } : facts, new Date(), rules, quota);
+    if (!decision.review) {
+      log(`skipped: ${decision.reason}`);
+      return;
+    }
+    const why = force ? 'asked by hand' : decision.why;
+    log(`review: ${why}`);
+    try {
+      const outcome = await reviewWithLovable(gh, new LovableRelay(relayUrl, relayToken, `reviewer:${repo}`), { number, head, why }, { log });
+      log(`outcome: ${outcome.kind}`);
+      if (outcome.kind !== 'reviewed' && 'failure' in outcome) {
+        await postFailure(gh, number, head, outcome.failure, log, headKey);
+      }
+    } catch (error) {
+      if (!(error instanceof HttpError && error.transient)) {
+        await postFailure(gh, number, head, 'unavailable', log, headKey);
+      }
+      throw error;
+    }
+  } catch (error) {
+    log(`error: ${errorText(error)}`);
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
+async function sweep(): Promise<void> {
+  if (sweeping || stopping) return;
+  sweeping = true;
+  try {
+    const [quotaOwner = '', quotaRepo = ''] = repos[0]!.split('/');
+    quota = quotaToken ? await readQuota(new GitHub(quotaToken, quotaOwner, quotaRepo)) : null;
+    for (const repository of repos) {
+      if (stopping) break;
+      const [owner = '', repo = ''] = repository.split('/');
+      try {
+        const gh = new GitHub(await auth.installationToken(owner, repo), owner, repo);
+        const pulls = await pages<PullRequest>(gh, gh.repoPath('/pulls?state=open&per_page=100'));
+        for (const pr of pulls) {
+          if (stopping) break;
+          await consider(owner, repo, pr.number);
+        }
+      } catch (error) {
+        logLine(repository, `sweep skipped: ${errorText(error)}`);
+      }
+    }
+  } catch (error) {
+    logLine('sweep', `error: ${errorText(error)}`);
+  } finally {
+    sweeping = false;
+  }
+}
+
+function equalSecret(actual: string, expected: string): boolean {
+  const a = Buffer.from(actual);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+interface Webhook {
+  action?: string;
+  label?: { name?: string };
+  repository?: { name?: string; owner?: { login?: string } };
+  pull_request?: { number?: number };
+  number?: number;
+}
+
+async function handleWebhook(raw: Buffer, event: string): Promise<void> {
+  try {
+    if (event !== 'pull_request') return;
+    const payload = JSON.parse(raw.toString('utf8')) as Webhook;
+    if (payload.action !== 'labeled' || payload.label?.name !== RELAY_LABEL) return;
+    const owner = payload.repository?.owner?.login;
+    const repo = payload.repository?.name;
+    const number = payload.pull_request?.number ?? payload.number;
+    if (owner && repo && typeof number === 'number' && Number.isSafeInteger(number) && number > 0 && allowed(owner, repo)) {
+      await consider(owner, repo, number);
+    }
+  } catch (error) {
+    logLine('webhook', `error: ${errorText(error)}`);
+  }
+}
+
+const server = createServer((req, res) => {
+  void (async () => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (req.method === 'GET' && url.pathname === '/health') {
+      res.writeHead(200).end('ok');
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/review') {
+      if (!equalSecret(String(req.headers.authorization ?? ''), `Bearer ${secret}`)) {
+        res.writeHead(401).end('unauthorized');
+        return;
+      }
+      const repository = url.searchParams.get('repo') ?? '';
+      const numberText = url.searchParams.get('number') ?? '';
+      const number = Number(numberText);
+      const [owner = '', repo = ''] = repository.split('/');
+      if (!repos.includes(repository.toLowerCase()) || !/^[1-9]\d*$/.test(numberText) || !Number.isSafeInteger(number)) {
+        res.writeHead(400).end('expected an allowlisted repo=owner/name and positive number');
+        return;
+      }
+      res.writeHead(202).end('accepted');
+      setImmediate(() => { void consider(owner, repo, number, true); });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/webhook') {
+      // The body is buffered before its signature can be checked: cap it so an unsigned flood cannot exhaust memory (GitHub caps payloads at 25 MB; a pull request event is far smaller).
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        size += buf.length;
+        if (size > MAX_BODY) {
+          res.writeHead(413).end('payload too large');
+          req.destroy();
+          return;
+        }
+        chunks.push(buf);
+      }
+      const raw = Buffer.concat(chunks);
+      const expected = `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+      if (!equalSecret(String(req.headers['x-hub-signature-256'] ?? ''), expected)) {
+        res.writeHead(401).end('unauthorized');
+        return;
+      }
+      const event = String(req.headers['x-github-event'] ?? '');
+      res.writeHead(event === 'ping' ? 200 : 202).end(event === 'ping' ? 'ok' : 'accepted');
+      setImmediate(() => { void handleWebhook(raw, event); });
+      return;
+    }
+    res.writeHead(404).end('not found');
+  })().catch((error: unknown) => {
+    logLine('http', `error: ${errorText(error)}`);
+    if (!res.headersSent) res.writeHead(400);
+    res.end();
+  });
+});
+
+server.on('error', (error) => {
+  logLine('server', `error: ${errorText(error)}`);
+});
+server.listen(port, () => logLine('server', `listening on ${port}`));
+const firstSweep = setTimeout(() => { void sweep(); }, 30_000);
+const sweepTimer = setInterval(() => { void sweep(); }, sweepMs);
+
+process.once('SIGTERM', () => {
+  stopping = true;
+  clearTimeout(firstSweep);
+  clearInterval(sweepTimer);
+  server.close(() => process.exit(0));
+  // Bound shutdown if an incoming connection never finishes sending its body.
+  setTimeout(() => {
+    server.closeAllConnections();
+    process.exit(0);
+  }, 10_000).unref();
+});

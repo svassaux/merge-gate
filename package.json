@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Keeps a pull request in draft until its CI is green, Copilot has reviewed it and no review thread is open.",
   "scripts": {
+    "start": "node src/server.ts",
     "build": "esbuild src/main.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/index.js --legal-comments=none",
     "typecheck": "tsc",
     "test": "node --test test/*.test.ts",

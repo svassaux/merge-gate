@@ -24,6 +24,10 @@ on:
         description: "Copilot's review effort, named on every request the gate makes: `lite`, `balanced`, `max` or `adaptive`."
         type: string
         default: lite
+      reviewer-app:
+        description: "The GitHub App that reviews in Copilot's place outside Actions: the gate labels the pull request `relay-review` and waits for its review. Empty: the gate has the Lovable relay review it itself."
+        type: string
+        default: lovable-reviewer
       local:
         description: Run the action from the caller's checkout instead of the release (this repository's own pull requests).
         type: boolean
@@ -78,6 +82,7 @@ jobs:
           copilot-effort: ${{ inputs.copilot-effort }}
           required-checks: ${{ inputs.required-checks }}
           ignore-checks: ${{ inputs.ignore-checks }}
+          reviewer-app: ${{ inputs.reviewer-app }}
       - if: ${{ inputs.local }}
         uses: actions/checkout@v4
       - if: ${{ inputs.local }}
@@ -90,3 +95,4 @@ jobs:
           copilot-effort: ${{ inputs.copilot-effort }}
           required-checks: ${{ inputs.required-checks }}
           ignore-checks: ${{ inputs.ignore-checks }}
+          reviewer-app: ${{ inputs.reviewer-app }}
