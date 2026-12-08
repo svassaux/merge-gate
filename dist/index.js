@@ -105,6 +105,7 @@ var REVIEW_EFFORTS = ["lite", "balanced", "max", "adaptive"];
 var COPILOT_WORKFLOW = "Copilot";
 var NOTE_MARK = "<!-- merge-gate:unreviewed";
 var LOVABLE_MARK = "<!-- merge-gate:lovable-review";
+var APP_FAILED_MARK = "<!-- lovable-reviewer:failed";
 var AWAIT_PREFIX = "MERGE_GATE_AWAIT_";
 var COPILOT_TIMEOUT_MIN = 20;
 var RULESET_GRACE_MIN = 5;
@@ -479,8 +480,8 @@ var LovableRelay = class {
 };
 
 // src/review.ts
-var DEEP = { id: "openai/gpt-6.1-terra", label: "GPT-6.1 terra", ladder: ["high", "medium", "low"] };
-var SECOND = { id: "openai/gpt-6.1-sol", label: "GPT-6.1 sol", ladder: ["high", "medium", "low"] };
+var DEEP = { id: "openai/gpt-6.2-astra", label: "GPT-6.2 astra", ladder: ["high", "medium", "low"] };
+var SECOND = { id: "openai/gpt-6.2-sol", label: "GPT-6.2 sol", ladder: ["high", "medium", "low"] };
 var WIDE = { id: "google/gemini-4-argon", label: "Gemini 4 argon", ladder: ["medium", null] };
 var LIMITS = {
   chunk: 36e3,
@@ -858,6 +859,9 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   return { kind: "reviewed", threads: posted, line: `relue par Lovable : ${facts}` };
 }
 
+// src/reviewer.ts
+var RELAY_LABEL = "relay-review";
+
 // src/snapshot.ts
 var SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   viewer{login}
@@ -867,13 +871,13 @@ var SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
       labels(first:50){nodes{name}}
       reviewRequests(first:30){nodes{requestedReviewer{__typename ... on Bot{login}}}}
       reviews(last:50,author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){nodes{submittedAt commit{oid} comments{totalCount}}}
-      gateReviews:reviews(first:100,states:[COMMENTED]){nodes{author{login} body submittedAt commit{oid}}}
-      lateGateReviews:reviews(last:100,states:[COMMENTED]){nodes{author{login} body submittedAt commit{oid}}}
+      gateReviews:reviews(first:100,states:[COMMENTED]){nodes{author{__typename login} body submittedAt commit{oid}}}
+      lateGateReviews:reviews(last:100,states:[COMMENTED]){nodes{author{__typename login} body submittedAt commit{oid}}}
       reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{isResolved}}
       timelineItems(last:100,itemTypes:[REVIEW_REQUESTED_EVENT,LABELED_EVENT]){nodes{__typename
         ... on ReviewRequestedEvent{createdAt requestedReviewer{__typename ... on Bot{login}}}
         ... on LabeledEvent{createdAt label{name}}}}
-      comments(last:100){nodes{id body}}
+      comments(last:100){nodes{id body author{__typename login}}}
       commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{__typename
         ... on CheckRun{name status conclusion startedAt completedAt checkSuite{conclusion workflowRun{databaseId workflow{databaseId name}}}}
         ... on StatusContext{context state description createdAt}}}}}}}
@@ -931,22 +935,32 @@ function toCheck(c, superseded) {
   return { ...of, name: c.name, state, at };
 }
 var NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?/;
+var APP_FAILED_FIELDS = /^<!-- lovable-reviewer:failed head=([0-9a-f]{40}) failure=(credits|token|unavailable) -->/;
 function toNote(comment) {
   if (!comment.body.startsWith(NOTE_MARK)) return null;
   const m = NOTE_FIELDS.exec(comment.body);
   return m?.[1] && m[2] ? { id: comment.id, head: m[1], reason: m[2], lovable: m[3] ?? null } : null;
 }
 var isCopilot = (r) => r?.__typename === "Bot" && r.login === COPILOT_LOGIN;
-function parseSnapshot(pr, viewer = "") {
+function parseSnapshot(pr, viewer = "", app = "") {
   const timeline = present(pr.timelineItems.nodes);
   const latest = (times) => times.filter((t) => !!t).sort().at(-1) ?? null;
   const commit = present(pr.commits.nodes)[0]?.commit;
   const contexts = present(commit?.statusCheckRollup?.contexts.nodes ?? []);
   const superseded = supersededRuns(contexts);
   const gate = contexts.find((c) => c.__typename === "StatusContext" && c.context === CONTEXT);
-  const notes = present(pr.comments.nodes).map(toNote).filter((n) => n !== null);
+  const comments = present(pr.comments.nodes);
+  const notes = comments.map(toNote).filter((n) => n !== null);
+  let appFailure = null;
+  if (app) {
+    for (const c of comments) {
+      if (c.author?.__typename !== "Bot" || c.author.login !== app || !c.body.startsWith(APP_FAILED_MARK)) continue;
+      const m = APP_FAILED_FIELDS.exec(c.body);
+      if (m?.[1] === pr.headRefOid && m[2]) appFailure = m[2];
+    }
+  }
   const lovable = present([...pr.gateReviews?.nodes ?? [], ...pr.lateGateReviews?.nodes ?? []]).find(
-    (r) => !!viewer && r.author?.login === viewer && r.body.startsWith(LOVABLE_MARK) && r.commit && r.submittedAt
+    (r) => (!!viewer && r.author?.login === viewer || !!app && r.author?.__typename === "Bot" && r.author.login === app) && r.body.startsWith(LOVABLE_MARK) && r.commit && r.submittedAt
   );
   return {
     id: pr.id,
@@ -962,18 +976,19 @@ function parseSnapshot(pr, viewer = "") {
     ),
     copilotReviews: present(pr.reviews.nodes).filter((r) => r.submittedAt && r.commit).map((r) => ({ commit: r.commit.oid, submittedAt: r.submittedAt, comments: r.comments.totalCount })).sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)),
     lovableReview: lovable ? { commit: lovable.commit.oid, submittedAt: lovable.submittedAt } : null,
+    appFailure,
     unresolvedThreads: present(pr.reviewThreads.nodes).filter((t) => !t.isResolved).length,
     checks: contexts.map((c) => toCheck(c, superseded)),
     gateStatus: gate?.__typename === "StatusContext" ? { state: gate.state.toLowerCase(), description: gate.description ?? "", at: gate.createdAt } : null,
     note: notes.at(-1) ?? null
   };
 }
-async function readSnapshot(gh, number) {
+async function readSnapshot(gh, number, app = "") {
   const vars = { owner: gh.owner, name: gh.repo, number };
   const data = await gh.graphql(SNAPSHOT_QUERY, vars);
   const pr = data.repository.pullRequest;
   if (!pr) return null;
-  const snapshot = parseSnapshot(pr, data.viewer?.login);
+  const snapshot = parseSnapshot(pr, data.viewer?.login, app);
   let page = pr.reviewThreads.pageInfo;
   while (page.hasNextPage && page.endCursor) {
     const more = await gh.graphql(THREADS_QUERY, {
@@ -1254,10 +1269,10 @@ async function apply(gh, s, plan, quota, runUrl, restamp = false) {
   }
 }
 async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
-  let s = await readSnapshot(gh, number);
+  let s = await readSnapshot(gh, number, cfg.reviewerApp);
   if (!s) return `#${number} \u2014 introuvable`;
   const now = opts.now ?? /* @__PURE__ */ new Date();
-  const lovable = cfg.lovable && opts.relay !== void 0;
+  const lovable = cfg.lovable && (opts.relay !== void 0 || cfg.reviewerApp !== "");
   const relayFree = !opts.relayTurn?.taken;
   let ci = ciVerdict(s.checks, cfg);
   const review = reviewState(s, cfg, now);
@@ -1270,6 +1285,26 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
     if (failure !== null) plan = decide(s, ci, { kind: "unreviewed", reason: failure.reason, lovable: null }, quota, lovable, relayFree);
   }
   let reviewed = "";
+  const afterFailure = (snapshot, reason, failure) => {
+    const current = reviewState(snapshot, cfg, now);
+    return decide(snapshot, ci, current.kind === "done" ? current : { kind: "unreviewed", reason, lovable: failure }, quota, lovable);
+  };
+  if (cfg.reviewerApp !== "" && wantsLovable(s, ci, plan)) {
+    if (s.appFailure !== null) {
+      plan = afterFailure(s, plan.review.reason, s.appFailure);
+    } else {
+      await apply(gh, s, plan, quota, runUrl, true);
+      let labelFailure = "";
+      try {
+        const res = await gh.rest("POST", gh.repoPath(`/issues/${number}/labels`), { labels: [RELAY_LABEL] });
+        if (res.status >= 400) throw new Error(`GitHub : ${res.status}`);
+      } catch (err) {
+        labelFailure = ` \xB7 label ${RELAY_LABEL} en \xE9chec : ${err instanceof Error ? err.message : String(err)}`;
+      }
+      const facts2 = `CI ${ci.state} \xB7 ${s.unresolvedThreads} fil(s) \xB7 revue ${review.kind}${quota ? ` \xB7 quota ${quota.remaining ?? "?"}${quota.overageRemaining === null ? "" : ` (overage ${quota.overageRemaining})`}` : ""}`;
+      return `#${number} ${s.head.slice(0, 7)} \u2014 ${facts2}${requested} \u2192 ${plan.kind}${plan.status ? ` : ${plan.status.description}` : ""}${labelFailure} \xB7 relecture confi\xE9e \xE0 ${cfg.reviewerApp}`;
+    }
+  }
   if (opts.relay && relayFree && wantsLovable(s, ci, plan)) {
     if (opts.relayTurn) opts.relayTurn.taken = true;
     await apply(gh, s, plan, quota, runUrl, true);
@@ -1284,7 +1319,7 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
     }
     if (outcome.kind === "moved") return `#${number} ${s.head.slice(0, 7)} \u2014 la t\xEAte a boug\xE9 pendant la relecture, rien n\u2019est post\xE9 : le run de la nouvelle t\xEAte d\xE9cidera`;
     reviewed = ` \xB7 ${outcome.line}`;
-    const fresh = await readSnapshot(gh, number);
+    const fresh = await readSnapshot(gh, number, cfg.reviewerApp);
     if (!fresh) return `#${number} \u2014 introuvable`;
     if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} \u2014 ${outcome.line} \xB7 la t\xEAte a boug\xE9 depuis : son run d\xE9cidera`;
     ci = ciVerdict(fresh.checks, cfg);
@@ -1297,8 +1332,7 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
       plan = decide(s, ci, reviewState(s, cfg, now), quota, lovable);
     } else {
       s = { ...fresh, unresolvedThreads: Math.max(fresh.unresolvedThreads, outcome.threads) };
-      const current = reviewState(s, cfg, now);
-      plan = decide(s, ci, current.kind === "done" ? current : { kind: "unreviewed", reason, lovable: outcome.failure }, quota, lovable);
+      plan = afterFailure(s, reason, outcome.failure);
     }
   }
   await apply(gh, s, plan, quota, runUrl);
@@ -1354,13 +1388,15 @@ async function main() {
   if (!relayUrl !== !relayToken) console.log("::warning title=merge-gate::Un seul des deux secrets du relais Lovable (LOVABLE_RELAY_URL, LOVABLE_RELAY_TOKEN) : pas de relecture Lovable.");
   const [owner = "", repo = ""] = (process.env["GITHUB_REPOSITORY"] ?? "").split("/");
   const relay = relayUrl && relayToken ? new LovableRelay(relayUrl, relayToken, `merge-gate:${repo}`) : void 0;
+  const reviewerApp = input("reviewer-app");
   const cfg = {
     firstReview,
     copilotEffort,
     requiredChecks: list(input("required-checks")),
     ignoreChecks: list(input("ignore-checks")),
     ownWorkflow: process.env["GITHUB_WORKFLOW"] ?? "",
-    lovable: relay !== void 0
+    reviewerApp,
+    lovable: relay !== void 0 || reviewerApp !== ""
   };
   const gh = new GitHub(token, owner, repo, process.env["GITHUB_API_URL"]);
   const runUrl = `${process.env["GITHUB_SERVER_URL"] ?? "https://github.com"}/${owner}/${repo}/actions/runs/${process.env["GITHUB_RUN_ID"] ?? ""}`;

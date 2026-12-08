@@ -39,8 +39,8 @@ export interface ModelSpec {
  * Gemini 4 argon answered in 9 to 11 s at `medium` or `low` and never within the relay's 126 s at
  * `high`; Gemini 3.8 Flash, the relay's default elsewhere, timed out on that review at every effort.
  */
-export const DEEP: ModelSpec = { id: 'openai/gpt-6.1-terra', label: 'GPT-6.1 terra', ladder: ['high', 'medium', 'low'] };
-export const SECOND: ModelSpec = { id: 'openai/gpt-6.1-sol', label: 'GPT-6.1 sol', ladder: ['high', 'medium', 'low'] };
+export const DEEP: ModelSpec = { id: 'openai/gpt-6.2-astra', label: 'GPT-6.2 astra', ladder: ['high', 'medium', 'low'] };
+export const SECOND: ModelSpec = { id: 'openai/gpt-6.2-sol', label: 'GPT-6.2 sol', ladder: ['high', 'medium', 'low'] };
 export const WIDE: ModelSpec = { id: 'google/gemini-4-argon', label: 'Gemini 4 argon', ladder: ['medium', null] };
 
 export interface Limits {

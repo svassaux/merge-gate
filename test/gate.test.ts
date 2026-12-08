@@ -404,7 +404,7 @@ function fakeRelay(findings: { line: number; title: string }[], error: RelayErro
       const done = (value: unknown) => ({ value: value as T, usage: { prompt: 1, completion: 1, reasoning: 0 }, model: req.model, ms: 1 });
       if (req.schema !== VERDICTS_SCHEMA) {
         // One finder only, so that each finding is proposed once.
-        const mine = req.model === 'openai/gpt-6.1-terra' ? findings : [];
+        const mine = req.model === 'openai/gpt-6.2-astra' ? findings : [];
         return done({ findings: mine.map((f) => ({ path: 'src/a.ts', severity: 'high', category: 'logic', explanation: 'Divides by zero.', fix: '', ...f })) });
       }
       const candidates = JSON.parse(req.user.slice(req.user.indexOf('[', req.user.indexOf('===== CANDIDATE FINDINGS')))) as { id: number }[];

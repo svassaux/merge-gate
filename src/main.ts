@@ -26,13 +26,15 @@ async function main(): Promise<void> {
   if (!relayUrl !== !relayToken) console.log('::warning title=merge-gate::Un seul des deux secrets du relais Lovable (LOVABLE_RELAY_URL, LOVABLE_RELAY_TOKEN) : pas de relecture Lovable.');
   const [owner = '', repo = ''] = (process.env['GITHUB_REPOSITORY'] ?? '').split('/');
   const relay = relayUrl && relayToken ? new LovableRelay(relayUrl, relayToken, `merge-gate:${repo}`) : undefined;
+  const reviewerApp = input('reviewer-app');
   const cfg: Config = {
     firstReview,
     copilotEffort,
     requiredChecks: list(input('required-checks')),
     ignoreChecks: list(input('ignore-checks')),
     ownWorkflow: process.env['GITHUB_WORKFLOW'] ?? '',
-    lovable: relay !== undefined,
+    reviewerApp,
+    lovable: relay !== undefined || reviewerApp !== '',
   };
   const gh = new GitHub(token, owner, repo, process.env['GITHUB_API_URL']);
   const runUrl = `${process.env['GITHUB_SERVER_URL'] ?? 'https://github.com'}/${owner}/${repo}/actions/runs/${process.env['GITHUB_RUN_ID'] ?? ''}`;

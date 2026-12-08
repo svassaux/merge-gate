@@ -1,5 +1,6 @@
 import type { Api } from './github.ts';
 import {
+  APP_FAILED_MARK,
   CONTEXT,
   COPILOT_LOGIN,
   LABEL,
@@ -22,13 +23,13 @@ export const SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
       labels(first:50){nodes{name}}
       reviewRequests(first:30){nodes{requestedReviewer{__typename ... on Bot{login}}}}
       reviews(last:50,author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){nodes{submittedAt commit{oid} comments{totalCount}}}
-      gateReviews:reviews(first:100,states:[COMMENTED]){nodes{author{login} body submittedAt commit{oid}}}
-      lateGateReviews:reviews(last:100,states:[COMMENTED]){nodes{author{login} body submittedAt commit{oid}}}
+      gateReviews:reviews(first:100,states:[COMMENTED]){nodes{author{__typename login} body submittedAt commit{oid}}}
+      lateGateReviews:reviews(last:100,states:[COMMENTED]){nodes{author{__typename login} body submittedAt commit{oid}}}
       reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{isResolved}}
       timelineItems(last:100,itemTypes:[REVIEW_REQUESTED_EVENT,LABELED_EVENT]){nodes{__typename
         ... on ReviewRequestedEvent{createdAt requestedReviewer{__typename ... on Bot{login}}}
         ... on LabeledEvent{createdAt label{name}}}}
-      comments(last:100){nodes{id body}}
+      comments(last:100){nodes{id body author{__typename login}}}
       commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{__typename
         ... on CheckRun{name status conclusion startedAt completedAt checkSuite{conclusion workflowRun{databaseId workflow{databaseId name}}}}
         ... on StatusContext{context state description createdAt}}}}}}}
@@ -77,7 +78,7 @@ type Context =
     }
   | { __typename: 'StatusContext'; context: string; state: string; description: string | null; createdAt: string };
 
-type GateReview = { author?: { login: string } | null; body: string; submittedAt: string | null; commit: { oid: string } | null };
+type GateReview = { author?: { __typename?: string; login: string } | null; body: string; submittedAt: string | null; commit: { oid: string } | null };
 
 export interface RawPullRequest {
   id: string;
@@ -104,7 +105,7 @@ export interface RawPullRequest {
     requestedReviewer?: Reviewer;
     label?: { name: string } | null;
   }>;
-  comments: Page<{ id: string; body: string }>;
+  comments: Page<{ id: string; body: string; author?: { __typename?: string; login: string } | null }>;
   commits: Page<{ commit: { oid: string; statusCheckRollup: { contexts: Page<Context> } | null } }>;
 }
 
@@ -176,6 +177,7 @@ function toCheck(c: Context, superseded: ReadonlySet<number>): Check {
 }
 
 const NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?/;
+const APP_FAILED_FIELDS = /^<!-- lovable-reviewer:failed head=([0-9a-f]{40}) failure=(credits|token|unavailable) -->/;
 
 function toNote(comment: { id: string; body: string }): Note | null {
   if (!comment.body.startsWith(NOTE_MARK)) return null;
@@ -187,19 +189,31 @@ const isCopilot = (r: Reviewer | undefined) => r?.__typename === 'Bot' && r.logi
 
 /**
  * The pull request as the gate sees it. `unresolvedThreads` counts the first page; `readSnapshot` adds the rest.
- * `viewer`: the gate token's owner, who posts the relay's reviews — on a public repository anyone can
- * post a review that starts with their mark.
+ * The relay's review starts with LOVABLE_MARK, has commit and submittedAt, and is posted by `viewer`,
+ * the gate token's owner, or by the Bot with non-empty `app` login (GraphQL omits [bot]).
+ * App failures come only from that Bot's strict marker on the current head, last matching comment wins.
  */
-export function parseSnapshot(pr: RawPullRequest, viewer = ''): Snapshot {
+export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapshot {
   const timeline = present(pr.timelineItems.nodes);
   const latest = (times: (string | undefined)[]) => times.filter((t): t is string => !!t).sort().at(-1) ?? null;
   const commit = present(pr.commits.nodes)[0]?.commit;
   const contexts = present(commit?.statusCheckRollup?.contexts.nodes ?? []);
   const superseded = supersededRuns(contexts);
   const gate = contexts.find((c) => c.__typename === 'StatusContext' && c.context === CONTEXT);
-  const notes = present(pr.comments.nodes).map(toNote).filter((n): n is Note => n !== null);
+  const comments = present(pr.comments.nodes);
+  const notes = comments.map(toNote).filter((n): n is Note => n !== null);
+  let appFailure: LovableFailure | null = null;
+  if (app) {
+    for (const c of comments) {
+      if (c.author?.__typename !== 'Bot' || c.author.login !== app || !c.body.startsWith(APP_FAILED_MARK)) continue;
+      const m = APP_FAILED_FIELDS.exec(c.body);
+      if (m?.[1] === pr.headRefOid && m[2]) appFailure = m[2] as LovableFailure;
+    }
+  }
   const lovable = present([...(pr.gateReviews?.nodes ?? []), ...(pr.lateGateReviews?.nodes ?? [])]).find(
-    (r) => !!viewer && r.author?.login === viewer && r.body.startsWith(LOVABLE_MARK) && r.commit && r.submittedAt,
+    (r) =>
+      ((!!viewer && r.author?.login === viewer) || (!!app && r.author?.__typename === 'Bot' && r.author.login === app)) &&
+      r.body.startsWith(LOVABLE_MARK) && r.commit && r.submittedAt,
   );
   return {
     id: pr.id,
@@ -218,6 +232,7 @@ export function parseSnapshot(pr: RawPullRequest, viewer = ''): Snapshot {
       .map((r) => ({ commit: r.commit!.oid, submittedAt: r.submittedAt!, comments: r.comments.totalCount }))
       .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)),
     lovableReview: lovable ? { commit: lovable.commit!.oid, submittedAt: lovable.submittedAt! } : null,
+    appFailure,
     unresolvedThreads: present(pr.reviewThreads.nodes).filter((t) => !t.isResolved).length,
     checks: contexts.map((c) => toCheck(c, superseded)),
     gateStatus:
@@ -226,12 +241,12 @@ export function parseSnapshot(pr: RawPullRequest, viewer = ''): Snapshot {
   };
 }
 
-export async function readSnapshot(gh: Api, number: number): Promise<Snapshot | null> {
+export async function readSnapshot(gh: Api, number: number, app = ''): Promise<Snapshot | null> {
   const vars = { owner: gh.owner, name: gh.repo, number };
   const data = await gh.graphql<{ viewer?: { login: string }; repository: { pullRequest: RawPullRequest | null } }>(SNAPSHOT_QUERY, vars);
   const pr = data.repository.pullRequest;
   if (!pr) return null;
-  const snapshot = parseSnapshot(pr, data.viewer?.login);
+  const snapshot = parseSnapshot(pr, data.viewer?.login, app);
   let page = pr.reviewThreads.pageInfo;
   while (page.hasNextPage && page.endCursor) {
     const more = await gh.graphql<{ repository: { pullRequest: { reviewThreads: Threads } } }>(THREADS_QUERY, {

@@ -14,6 +14,7 @@ import {
 } from './model.ts';
 import type { Relay } from './relay.ts';
 import { reviewWithLovable, type LovableOutcome, type ReviewOptions } from './review.ts';
+import { RELAY_LABEL } from './reviewer.ts';
 import { readQueue, readQuota, readSnapshot } from './snapshot.ts';
 import { ciVerdict, decide, LOVABLE_REASONS, REASONS, reviewState, wantsLovable, wantsRequest, type Plan, type Status } from './verdict.ts';
 
@@ -150,10 +151,10 @@ export interface Options {
  * decides again on what that review left: its threads, or the relay's failure.
  */
 export async function gatePullRequest(gh: Api, number: number, cfg: Config, runUrl: string, opts: Options = {}): Promise<string> {
-  let s = await readSnapshot(gh, number);
+  let s = await readSnapshot(gh, number, cfg.reviewerApp);
   if (!s) return `#${number} — introuvable`;
   const now = opts.now ?? new Date();
-  const lovable = cfg.lovable && opts.relay !== undefined;
+  const lovable = cfg.lovable && (opts.relay !== undefined || cfg.reviewerApp !== '');
   const relayFree = !opts.relayTurn?.taken;
   let ci = ciVerdict(s.checks, cfg);
   const review = reviewState(s, cfg, now);
@@ -166,6 +167,28 @@ export async function gatePullRequest(gh: Api, number: number, cfg: Config, runU
     if (failure !== null) plan = decide(s, ci, { kind: 'unreviewed', reason: failure.reason, lovable: null }, quota, lovable, relayFree);
   }
   let reviewed = '';
+  const afterFailure = (snapshot: Snapshot, reason: Unreviewed, failure: LovableFailure): Plan => {
+    const current = reviewState(snapshot, cfg, now);
+    return decide(snapshot, ci, current.kind === 'done' ? current : { kind: 'unreviewed', reason, lovable: failure }, quota, lovable);
+  };
+  if (cfg.reviewerApp !== '' && wantsLovable(s, ci, plan)) {
+    if (s.appFailure !== null) {
+      plan = afterFailure(s, plan.review.reason, s.appFailure);
+    } else {
+      // The app reviews outside Actions and posts as its own bot; the gate only hands over
+      // and holds the pull request until that review lands.
+      await apply(gh, s, plan, quota, runUrl, true);
+      let labelFailure = '';
+      try {
+        const res = await gh.rest('POST', gh.repoPath(`/issues/${number}/labels`), { labels: [RELAY_LABEL] });
+        if (res.status >= 400) throw new Error(`GitHub : ${res.status}`);
+      } catch (err) {
+        labelFailure = ` · label ${RELAY_LABEL} en échec : ${err instanceof Error ? err.message : String(err)}`;
+      }
+      const facts = `CI ${ci.state} · ${s.unresolvedThreads} fil(s) · revue ${review.kind}${quota ? ` · quota ${quota.remaining ?? '?'}${quota.overageRemaining === null ? '' : ` (overage ${quota.overageRemaining})`}` : ''}`;
+      return `#${number} ${s.head.slice(0, 7)} — ${facts}${requested} → ${plan.kind}${plan.status ? ` : ${plan.status.description}` : ''}${labelFailure} · relecture confiée à ${cfg.reviewerApp}`;
+    }
+  }
   if (opts.relay && relayFree && wantsLovable(s, ci, plan)) {
     if (opts.relayTurn) opts.relayTurn.taken = true;
     // Said before the minutes the review takes: the pull request is held, and the status names the
@@ -188,7 +211,7 @@ export async function gatePullRequest(gh: Api, number: number, cfg: Config, runU
     reviewed = ` · ${outcome.line}`;
     // Minutes went by: the CI, the threads and the head may have moved. Decide on the pull request as it
     // is now, with what the review left — counted even when GitHub's read lags behind the post.
-    const fresh = await readSnapshot(gh, number);
+    const fresh = await readSnapshot(gh, number, cfg.reviewerApp);
     if (!fresh) return `#${number} — introuvable`;
     if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} — ${outcome.line} · la tête a bougé depuis : son run décidera`;
     ci = ciVerdict(fresh.checks, cfg);
@@ -203,8 +226,7 @@ export async function gatePullRequest(gh: Api, number: number, cfg: Config, runU
       // An interrupted review may have posted what it had found, as information. A Copilot review that
       // landed meanwhile is the pull request's review: no note says there was none.
       s = { ...fresh, unresolvedThreads: Math.max(fresh.unresolvedThreads, outcome.threads) };
-      const current = reviewState(s, cfg, now);
-      plan = decide(s, ci, current.kind === 'done' ? current : { kind: 'unreviewed', reason, lovable: outcome.failure }, quota, lovable);
+      plan = afterFailure(s, reason, outcome.failure);
     }
   }
   await apply(gh, s, plan, quota, runUrl);
