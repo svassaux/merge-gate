@@ -88,12 +88,16 @@ class FakeGitHub implements Api {
     return {} as T;
   }
 
+  /** Copilot's review is on the REST list of reviews. */
+  copilotListed = false;
+
   async rest<T>(method: string, path: string, body?: unknown): Promise<Response<T>> {
     const short = `${method} ${path.replace(this.repoPath(''), '')}`;
     if (short === 'GET /copilot_internal/user') return { status: this.quota ? 200 : 404, data: this.quota as T };
     if (short.startsWith(this.failOn ?? '\0')) throw new Error(`${short} refused`);
     if (short.startsWith(this.outageOn ?? '\0')) throw new HttpError(this.outageStatus, `${short}: ${this.outageStatus}`);
     if (short === 'GET /pulls/77') return { status: 200, data: { title: 'A change', body: '', head: { sha: this.pr.headRefOid } } as T };
+    if (short.startsWith('GET /pulls/77/reviews')) return { status: 200, data: (this.copilotListed ? [{ user: { login: 'copilot-pull-request-reviewer[bot]' }, state: 'COMMENTED' }] : []) as T };
     if (short.startsWith('GET /pulls/77/files')) return { status: 200, data: (short.includes('page=1') ? this.files : []) as T };
     if (short.startsWith('GET /contents/')) return { status: 404, data: null as T };
     if (short === 'POST /pulls/77/reviews') {
@@ -602,6 +606,22 @@ describe('the Lovable relay in Copilot’s place', () => {
     await withRelay(gh, relay);
     assert.equal(gh.note, '');
     assert.equal(gh.statuses.at(-1), 'Prête — CI verte, relue par Copilot, aucun fil ouvert');
+  });
+
+  it('when Copilot reviews while the relay works (REST sees it, GraphQL not yet): nothing is posted and the pull request is opened on Copilot’s review at once', async () => {
+    const gh = new FakeGitHub(unreviewed());
+    gh.quota = OVERAGE;
+    const relay: Relay = {
+      async json() {
+        // REST lists the review; the GraphQL snapshot read afterwards does not yet (the lag a late read shows).
+        gh.copilotListed = true;
+        return { value: { findings: [] }, usage: { prompt: 1, completion: 1, reasoning: 0 }, model: 'm', ms: 1 } as never;
+      },
+    };
+    await withRelay(gh, relay);
+    assert.ok(!gh.calls.includes('POST /pulls/77/reviews'), 'the relay posts nothing');
+    assert.equal(gh.statuses.at(-1), 'Prête — CI verte, relue par Copilot, aucun fil ouvert');
+    assert.ok(gh.calls.includes('DELETE /actions/variables/MERGE_GATE_AWAIT_77'), 'no wake-up is left waiting');
   });
 
   it('has the relay review one pull request a run: the next waits, held and awaited, for a later run', async () => {

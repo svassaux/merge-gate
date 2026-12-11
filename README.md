@@ -134,7 +134,9 @@ gate the moment the review lands; the sweep is the fallback when nobody watches.
 
 When Copilot cannot review a head and the CI is not red and no thread is open, the gate holds the pull
 request ("Lovable relit"), has the relay review it, posts the review, and decides again on what it
-left. Each step spends as much as a relay call allows, many times over:
+left. Just before posting, it reads the reviews again: if Copilot reviewed meanwhile, nothing is posted
+and Copilot's review is the pull request's. The reviewer app never relays a pull request Copilot was
+asked about until 20 minutes of silence, even when the included quota is spent. Each step spends as much as a relay call allows, many times over:
 
 - **Reading.** Every changed file a person wrote, with its whole content at the head when it fits;
   deleted files, lock files, build output (`dist/`, `vendor/`, `node_modules/`… at any depth; not

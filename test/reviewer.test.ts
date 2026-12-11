@@ -95,6 +95,15 @@ function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
     assert.deepEqual(run({ finalizedAt: ago(1) }, exhausted), { review: true, why: "Copilot's included reviews are spent" });
   });
 
+  it('waits for Copilot inside its silence allowance even when the included quota is spent', () => {
+    assert.equal(run({ copilotRequestedAt: ago(5), finalizedAt: ago(10) }, exhausted).review, false);
+    assert.equal(run({ copilotRequestedAt: ago(5), finalizedAt: ago(10) }, overage).review, false);
+  });
+
+  it('reviews a spent quota once Copilot stayed silent past its allowance', () => {
+    assert.deepEqual(run({ copilotRequestedAt: ago(20), finalizedAt: ago(30) }, exhausted), { review: true, why: 'Copilot stayed silent 20 min after being asked' });
+  });
+
   it('reviews instead of paid overage', () => {
     assert.deepEqual(run({ finalizedAt: ago(1) }, overage), {
       review: true,

@@ -853,6 +853,17 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     log(`Lovable : la t\xEAte a boug\xE9 pendant la relecture (ou la PR est introuvable), rien n\u2019est post\xE9`);
     return { kind: "moved" };
   }
+  const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, "Copilot"];
+  for (let page = 1; ; page++) {
+    const batch = await gh.rest("GET", gh.repoPath(`/pulls/${input2.number}/reviews?per_page=100&page=${page}`));
+    if (batch.status !== 200) break;
+    const list2 = batch.data ?? [];
+    if (list2.some((r) => copilotNames.includes(r.user?.login ?? "") && r.state !== "DISMISSED" && r.state !== "PENDING")) {
+      log("Lovable : Copilot a relu cette PR pendant la relecture, rien n\u2019est post\xE9");
+      return { kind: "copilot" };
+    }
+    if (list2.length < 100) break;
+  }
   const posted = await post(gh, input2.number, input2.head, threads, body);
   const facts = `${posted} fil(s), ${finals.length}/${candidates.length} candidate(s) retenue(s)${unread.length > 0 ? `, ${unread.length} fichier(s) non relu(s)` : ""}, ${tally.ok}/${tally.calls} appels, ${tally.prompt} \u2192 ${tally.completion} jetons, ${seconds(clock() - t0)}`;
   if (interrupted) return { kind: "failed", failure: interrupted, threads: posted, line: `relecture Lovable interrompue (${interrupted}), post\xE9e pour information : ${facts}` };
@@ -1318,12 +1329,15 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
       outcome = { kind: "failed", failure: "unavailable", threads: 0, line: `relecture Lovable en \xE9chec : ${message}` };
     }
     if (outcome.kind === "moved") return `#${number} ${s.head.slice(0, 7)} \u2014 la t\xEAte a boug\xE9 pendant la relecture, rien n\u2019est post\xE9 : le run de la nouvelle t\xEAte d\xE9cidera`;
-    reviewed = ` \xB7 ${outcome.line}`;
+    reviewed = outcome.kind === "copilot" ? " \xB7 Copilot a relu pendant la relecture Lovable, rien n\u2019est post\xE9" : ` \xB7 ${outcome.line}`;
     const fresh = await readSnapshot(gh, number, cfg.reviewerApp);
     if (!fresh) return `#${number} \u2014 introuvable`;
-    if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} \u2014 ${outcome.line} \xB7 la t\xEAte a boug\xE9 depuis : son run d\xE9cidera`;
+    if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} \u2014${reviewed} \xB7 la t\xEAte a boug\xE9 depuis : son run d\xE9cidera`;
     ci = ciVerdict(fresh.checks, cfg);
-    if (outcome.kind === "reviewed") {
+    if (outcome.kind === "copilot") {
+      s = fresh.copilotReviews.length > 0 ? fresh : { ...fresh, copilotReviews: [{ commit: s.head, submittedAt: now.toISOString(), comments: 0 }] };
+      plan = decide(s, ci, reviewState(s, cfg, now), quota, lovable);
+    } else if (outcome.kind === "reviewed") {
       s = {
         ...fresh,
         lovableReview: fresh.lovableReview ?? { commit: s.head, submittedAt: now.toISOString() },
