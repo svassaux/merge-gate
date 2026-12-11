@@ -39,6 +39,8 @@ class FakeRepo implements Api {
   filesStatus = 200;
   /** Statuses the review POST gets in turn; 200 once they run out. */
   reviewAnswers: number[] = [];
+  /** Reviews already on the pull request, as GitHub lists them. */
+  existing: { user: { login: string }; state: string }[] = [];
   readonly posted: Posted[] = [];
 
   repoPath(path: string): string {
@@ -68,6 +70,7 @@ class FakeRepo implements Api {
         ? ok({ type: 'file', encoding: 'base64', content: Buffer.from(real.content).toString('base64') })
         : { status: 404, data: null as T };
     }
+    if (method === 'GET' && short.startsWith('/pulls/9/reviews')) return ok(this.existing);
     if (method === 'POST' && short === '/pulls/9/reviews') {
       this.posted.push(body as Posted);
       return { status: this.reviewAnswers.shift() ?? 200, data: null as T };
@@ -363,6 +366,19 @@ describe('the Lovable review', () => {
       assert.ok(relay.calls.length > 0);
       assert.equal(gh.posted.length, 0);
     }
+  });
+
+  it('posts nothing when Copilot reviewed this head while the relay worked', async () => {
+    const gh = new FakeRepo();
+    const relay = new FakeRelay();
+    relay.findings = [{ line: ADDED[0]!, severity: 'high', title: 'a real defect' }];
+    relay.fail = () => {
+      gh.existing.push({ user: { login: 'copilot-pull-request-reviewer[bot]' }, state: 'COMMENTED' });
+      return null;
+    };
+    assert.deepEqual(await review(gh, relay), { kind: 'copilot' });
+    assert.ok(relay.calls.length > 0);
+    assert.equal(gh.posted.length, 0);
   });
 
   it('reads nothing and asks nothing when the head moved: the next run reviews the new one', async () => {

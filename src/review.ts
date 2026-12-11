@@ -1,6 +1,6 @@
 import { anchor, annotate, numbered, pack, reviewable, type Annotated, type FileDiff, type Unit } from './diff.ts';
 import type { Api } from './github.ts';
-import { LOVABLE_MARK, type LovableFailure } from './model.ts';
+import { COPILOT_LOGIN, LOVABLE_MARK, type LovableFailure } from './model.ts';
 import {
   CROSS_SYSTEM,
   crossPrompt,
@@ -86,7 +86,9 @@ export type LovableOutcome =
    */
   | { kind: 'failed'; failure: LovableFailure; threads: number; line: string }
   /** The head moved while the gate read it: nothing is posted, the run for the new head reviews it. */
-  | { kind: 'moved' };
+  | { kind: 'moved' }
+  /** Copilot reviewed while the relay worked: its review stands, nothing is posted (the relay is the stand-in, never the second reader). */
+  | { kind: 'copilot' };
 
 interface Finding {
   path: string;
@@ -566,6 +568,19 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   if (now.status !== 200 || now.data?.head?.sha !== input.head) {
     log(`Lovable : la tête a bougé pendant la relecture (ou la PR est introuvable), rien n’est posté`);
     return { kind: 'moved' };
+  }
+  // Both callers relay only a pull request Copilot never reviewed, on any head: a Copilot review seen
+  // now arrived during the relay, whatever head it names. Every page: the newest review is on the last.
+  const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'];
+  for (let page = 1; ; page++) {
+    const batch = await gh.rest<{ user?: { login?: string } | null; state?: string }[] | null>('GET', gh.repoPath(`/pulls/${input.number}/reviews?per_page=100&page=${page}`));
+    if (batch.status !== 200) break;
+    const list = batch.data ?? [];
+    if (list.some((r) => copilotNames.includes(r.user?.login ?? '') && r.state !== 'DISMISSED' && r.state !== 'PENDING')) {
+      log('Lovable : Copilot a relu cette PR pendant la relecture, rien n’est posté');
+      return { kind: 'copilot' };
+    }
+    if (list.length < 100) break;
   }
   const posted = await post(gh, input.number, input.head, threads, body);
   const facts = `${posted} fil(s), ${finals.length}/${candidates.length} candidate(s) retenue(s)${unread.length > 0 ? `, ${unread.length} fichier(s) non relu(s)` : ''}, ${tally.ok}/${tally.calls} appels, ${tally.prompt} → ${tally.completion} jetons, ${seconds(clock() - t0)}`;

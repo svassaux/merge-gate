@@ -32,18 +32,21 @@ export function shouldReview(pr: PrFacts, now: Date, rules: Rules, quota: Quota 
   if (pr.labels.includes(RELAY_LABEL)) {
     return { review: true, why: 'the merge gate handed the review over (Copilot could not review)' };
   }
-  if (quota && (quota.exhausted || quota.overage)) {
-    return {
-      review: true,
-      why: quota.exhausted ? "Copilot's included reviews are spent" : "Copilot's included reviews are spent; only the paid overage is left",
-    };
-  }
   if (pr.copilotRequestedAt) {
     const elapsed = (now.getTime() - pr.copilotRequestedAt.getTime()) / 60_000;
     if (elapsed >= rules.requestedSilenceMin) {
       return { review: true, why: `Copilot stayed silent ${Math.floor(elapsed)} min after being asked` };
     }
     return { review: false, reason: `waiting for Copilot to answer (${rules.requestedSilenceMin} min silence allowance)` };
+  }
+  // Asked and still inside its silence allowance, Copilot is answered, not replaced: its included reviews
+  // may be spent and it still reviews (2026-12-11: both reviewed the same head). Spent quota hands over only
+  // when nobody asked Copilot or when it stayed silent.
+  if (quota && (quota.exhausted || quota.overage)) {
+    return {
+      review: true,
+      why: quota.exhausted ? "Copilot's included reviews are spent" : "Copilot's included reviews are spent; only the paid overage is left",
+    };
   }
   if (pr.finalizedAt) {
     const elapsed = (now.getTime() - pr.finalizedAt.getTime()) / 60_000;

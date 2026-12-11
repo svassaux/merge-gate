@@ -208,14 +208,19 @@ export async function gatePullRequest(gh: Api, number: number, cfg: Config, runU
       outcome = { kind: 'failed', failure: 'unavailable', threads: 0, line: `relecture Lovable en échec : ${message}` };
     }
     if (outcome.kind === 'moved') return `#${number} ${s.head.slice(0, 7)} — la tête a bougé pendant la relecture, rien n’est posté : le run de la nouvelle tête décidera`;
-    reviewed = ` · ${outcome.line}`;
+    reviewed = outcome.kind === 'copilot' ? ' · Copilot a relu pendant la relecture Lovable, rien n’est posté' : ` · ${outcome.line}`;
     // Minutes went by: the CI, the threads and the head may have moved. Decide on the pull request as it
     // is now, with what the review left — counted even when GitHub's read lags behind the post.
     const fresh = await readSnapshot(gh, number, cfg.reviewerApp);
     if (!fresh) return `#${number} — introuvable`;
-    if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} — ${outcome.line} · la tête a bougé depuis : son run décidera`;
+    if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} —${reviewed} · la tête a bougé depuis : son run décidera`;
     ci = ciVerdict(fresh.checks, cfg);
-    if (outcome.kind === 'reviewed') {
+    if (outcome.kind === 'copilot') {
+      // Copilot's review is the pull request's review: decide on it now, not at the next sweep.
+      // REST saw it; GraphQL may not yet: the observed review is counted, the threads and CI are not bypassed.
+      s = fresh.copilotReviews.length > 0 ? fresh : { ...fresh, copilotReviews: [{ commit: s.head, submittedAt: now.toISOString(), comments: 0 }] };
+      plan = decide(s, ci, reviewState(s, cfg, now), quota, lovable);
+    } else if (outcome.kind === 'reviewed') {
       s = {
         ...fresh,
         lovableReview: fresh.lovableReview ?? { commit: s.head, submittedAt: now.toISOString() },
