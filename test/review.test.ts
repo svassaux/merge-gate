@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { anchor, annotate } from '../src/diff.ts';
 import type { Api, Response } from '../src/github.ts';
-import { LOVABLE_MARK } from '../src/model.ts';
+import { ASKED_MARK, LOVABLE_MARK } from '../src/model.ts';
 import { VERDICTS_SCHEMA } from '../src/prompts.ts';
 import { RelayError, type JsonAnswer, type JsonRequest, type Relay } from '../src/relay.ts';
 import { DEEP, reviewWithLovable, SECOND, WIDE, type ReviewOptions } from '../src/review.ts';
@@ -379,6 +379,22 @@ describe('the Lovable review', () => {
     assert.deepEqual(await review(gh, relay), { kind: 'copilot' });
     assert.ok(relay.calls.length > 0);
     assert.equal(gh.posted.length, 0);
+  });
+
+  it('posts a review a person asked for even when Copilot reviewed, and says who asked', async () => {
+    const gh = new FakeRepo();
+    gh.existing.push({ user: { login: 'copilot-pull-request-reviewer[bot]' }, state: 'COMMENTED' });
+    const relay = new FakeRelay();
+    relay.findings = [{ line: ADDED[0]!, severity: 'high', title: 'a real defect' }];
+    const outcome = await reviewWithLovable(gh, relay, { number: 9, head: HEAD, why: 'asked', askedBy: 'svassaux' }, options);
+    assert.equal(outcome.kind, 'reviewed');
+    assert.equal(gh.posted.length, 1);
+    const body = gh.posted[0]!.body;
+    // Its own mark, never the gate's: an asked review is not the pull request's one review.
+    assert.ok(body.startsWith(`${ASKED_MARK} head=${HEAD} -->`), body);
+    assert.ok(!body.startsWith(LOVABLE_MARK), body);
+    assert.match(body, /Relecture demandée sur cette PR par svassaux/);
+    assert.doesNotMatch(body, /Copilot n’a pas relu/);
   });
 
   it('reads nothing and asks nothing when the head moved: the next run reviews the new one', async () => {

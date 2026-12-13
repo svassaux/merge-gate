@@ -2,10 +2,10 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { AppAuth } from './app-auth.ts';
 import { GitHub, HttpError } from './github.ts';
-import { APP_FAILED_MARK, COPILOT_LOGIN, LABEL, type LovableFailure, type Quota } from './model.ts';
+import { APP_FAILED_MARK, ASKED_FAILED_MARK, COPILOT_LOGIN, LABEL, type LovableFailure, type Quota } from './model.ts';
 import { LovableRelay } from './relay.ts';
 import { reviewWithLovable } from './review.ts';
-import { RELAY_LABEL, shouldReview, type PrFacts, type Rules } from './reviewer.ts';
+import { ASK_LABEL, askedBy, handedOver, RELAY_LABEL, shouldReview, type Asked, type PrFacts, type Rules, type WebhookPayload } from './reviewer.ts';
 import { readQuota } from './snapshot.ts';
 
 function required(name: string): string {
@@ -46,6 +46,10 @@ const requestedSilenceMin = setting('REQUESTED_SILENCE_MIN', 20, 0);
 const trustedRelayAuthors = (process.env['TRUSTED_RELAY_AUTHORS'] ?? 'svassaux').split(',').map((login) => login.trim()).filter(Boolean);
 const quotaToken = process.env['COPILOT_QUOTA_TOKEN'];
 const inFlight = new Set<string>();
+// A person's request (already checked: they can write) that arrived while the same pull request was in
+// flight — a sweep reading it, say — or whose head moved during its review: run once that work ends. One per
+// pull request: two requests of one head are one review.
+const pendingAsks = new Map<string, Asked>();
 const unpostedFailures = new Map<string, LovableFailure>();
 let quota: Quota | null = null;
 let sweeping = false;
@@ -93,6 +97,12 @@ async function postFailure(gh: GitHub, number: number, head: string, failure: Lo
   }
 }
 
+/** Says on the pull request that an asked review failed. Best effort: nothing but the asker reads it. */
+async function postAskedFailure(gh: GitHub, number: number, head: string, failure: LovableFailure, by: string, partial: boolean, log: (message: string) => void): Promise<void> {
+  const posted = partial ? 'ce qu’elle avait trouvé avant l’arrêt est posté pour information' : 'rien n’est posté';
+  await say(gh, number, `${ASKED_FAILED_MARK} head=${head} failure=${failure} -->\n\nLa relecture Lovable demandée par ${by} n’a pas abouti sur cette version (${failure}) : ${posted} ; la demander de nouveau la relance.`, log);
+}
+
 interface PullRequest {
   number: number;
   state: string;
@@ -105,6 +115,7 @@ interface PullRequest {
 interface Review {
   user: { login: string } | null;
   body: string | null;
+  commit_id?: string | null;
 }
 
 interface TimelineEvent {
@@ -121,18 +132,52 @@ function latest(events: TimelineEvent[]): Date | null {
 
 const MAX_BODY = 5 * 1024 * 1024;
 
-async function consider(owner: string, repo: string, number: number, force = false): Promise<void> {
+/** A comment on the pull request. Best effort: what the app does next does not depend on it. */
+async function say(gh: GitHub, number: number, body: string, log: (message: string) => void): Promise<void> {
+  try {
+    const response = await gh.rest('POST', gh.repoPath(`/issues/${number}/comments`), { body });
+    if (response.status < 200 || response.status >= 300) throw new Error(`comment: ${response.status}`);
+  } catch (error) {
+    log(`comment error: ${errorText(error)}`);
+  }
+}
+
+/** Acknowledges a request the moment it is taken: 👀 on the comment that asked, or the ask label taken off. */
+async function acknowledge(gh: GitHub, asked: Asked, log: (message: string) => void): Promise<void> {
+  try {
+    const response =
+      asked.request.via === 'label'
+        ? await gh.rest('DELETE', gh.repoPath(`/issues/${asked.number}/labels/${encodeURIComponent(ASK_LABEL)}`))
+        : asked.commentId !== undefined
+          ? await gh.rest('POST', gh.repoPath(`/issues/comments/${asked.commentId}/reactions`), { content: 'eyes' })
+          : null;
+    if (response && (response.status < 200 || response.status >= 300) && response.status !== 404) throw new Error(`acknowledge: ${response.status}`);
+  } catch (error) {
+    log(`acknowledge error: ${errorText(error)}`);
+  }
+}
+
+/** Whether a login may ask the app for a review: it can write to the repository. */
+async function canWrite(gh: GitHub, login: string): Promise<boolean> {
+  const response = await gh.rest<{ permission?: string }>('GET', gh.repoPath(`/collaborators/${encodeURIComponent(login)}/permission`));
+  return response.status === 200 && ['admin', 'maintain', 'write'].includes(response.data?.permission ?? '');
+}
+
+async function consider(owner: string, repo: string, number: number, force = false, asked?: Asked): Promise<void> {
   // One key per PR whatever the casing: the sweep lists repositories lowercased, a webhook names them as GitHub spells them.
   const key = `${owner}/${repo}#${number}`.toLowerCase();
   if (stopping || !allowed(owner, repo)) return;
   if (inFlight.has(key)) {
-    logLine(key, 'skipped: already in flight');
+    if (asked) pendingAsks.set(key, { ...asked, queued: true });
+    logLine(key, asked ? 'request queued: already in flight' : 'skipped: already in flight');
     return;
   }
   inFlight.add(key);
   const log = (message: string) => logLine(key, message);
+  let gh: GitHub | undefined;
+  let started = false;
   try {
-    const gh = new GitHub(await auth.installationToken(owner, repo), owner, repo);
+    gh = new GitHub(await auth.installationToken(owner, repo), owner, repo);
     const pr = await get<PullRequest>(gh, gh.repoPath(`/pulls/${number}`));
     if (pr.state !== 'open') {
       log('skipped: pull request is not open');
@@ -143,8 +188,10 @@ async function consider(owner: string, repo: string, number: number, force = fal
     const pendingFailure = unpostedFailures.get(headKey);
     if (pendingFailure !== undefined) {
       await postFailure(gh, number, head, pendingFailure, log, headKey);
-      log('skipped: failure comment pending, retried');
-      return;
+      if (!asked) {
+        log('skipped: failure comment pending, retried');
+        return;
+      }
     }
     const appLogin = await auth.appLogin();
     const reviews = await pages<Review>(gh, gh.repoPath(`/pulls/${number}/reviews?per_page=100`));
@@ -152,38 +199,54 @@ async function consider(owner: string, repo: string, number: number, force = fal
     const timeline = await pages<TimelineEvent>(gh, gh.repoPath(`/issues/${number}/timeline?per_page=100`));
     const finalizedAt = latest(timeline.filter((e) => e.event === 'ready_for_review' || (e.event === 'labeled' && e.label?.name === LABEL)));
     const facts: PrFacts = {
+      head,
       draft: pr.draft,
       labels: pr.labels.map((l) => l.name),
-      reviews: reviews.map((r) => ({ login: r.user?.login ?? '', body: r.body ?? '' })),
+      reviews: reviews.map((r) => ({ login: r.user?.login ?? '', body: r.body ?? '', commit: r.commit_id ?? null })),
       failedOnHead: comments.some((c) => c.user?.login === appLogin && (c.body ?? '').startsWith(`${APP_FAILED_MARK} head=${head} `)),
       finalizedAt: finalizedAt ?? (pr.draft ? null : new Date(pr.created_at)),
       copilotRequestedAt: latest(timeline.filter((e) => e.event === 'review_requested' && [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'].includes(e.requested_reviewer?.login ?? ''))),
     };
     const rules: Rules = { appLogin, trustedRelayAuthors, neverRequestedMin, requestedSilenceMin };
     // A synthetic hand-over bypasses timing, but still runs the safety rules first.
-    const decision = shouldReview(force ? { ...facts, labels: [...facts.labels, RELAY_LABEL] } : facts, new Date(), rules, quota);
+    const decision = shouldReview(force ? { ...facts, labels: [...facts.labels, RELAY_LABEL] } : facts, new Date(), rules, quota, asked?.request);
     if (!decision.review) {
       log(`skipped: ${decision.reason}`);
+      // A request that waited for the review of this very head is answered by that review: no second note.
+      if (asked && !asked.queued) await say(gh, number, `Demande de ${asked.request.by} : Lovable a déjà relu cette version (\`${head.slice(0, 7)}\`), rien de neuf à relire.`, log);
       return;
     }
     const why = force ? 'asked by hand' : decision.why;
     log(`review: ${why}`);
+    const input = { number, head, why, ...(decision.askedBy !== undefined ? { askedBy: decision.askedBy } : {}) };
+    started = true;
     try {
-      const outcome = await reviewWithLovable(gh, new LovableRelay(relayUrl, relayToken, `reviewer:${repo}`), { number, head, why }, { log });
+      const outcome = await reviewWithLovable(gh, new LovableRelay(relayUrl, relayToken, `reviewer:${repo}`), input, { log });
       log(`outcome: ${outcome.kind}`);
-      if (outcome.kind !== 'reviewed' && 'failure' in outcome) {
+      if (asked) {
+        // An asked review is the asker's: its head moving reviews the new one, its failure is said to them.
+        if (outcome.kind === 'moved') pendingAsks.set(key, { ...asked, queued: false });
+        if (outcome.kind === 'failed') await postAskedFailure(gh, number, head, outcome.failure, asked.request.by, outcome.threads > 0, log);
+      } else if (outcome.kind !== 'reviewed' && 'failure' in outcome) {
         await postFailure(gh, number, head, outcome.failure, log, headKey);
       }
     } catch (error) {
-      if (!(error instanceof HttpError && error.transient)) {
-        await postFailure(gh, number, head, 'unavailable', log, headKey);
-      }
+      if (asked) await postAskedFailure(gh, number, head, 'unavailable', asked.request.by, false, log);
+      else if (!(error instanceof HttpError && error.transient)) await postFailure(gh, number, head, 'unavailable', log, headKey);
       throw error;
     }
   } catch (error) {
     log(`error: ${errorText(error)}`);
+    // A request already acknowledged (👀, label taken off) that could not even start is said to its asker,
+    // or it would be lost without a word; the sweep never takes a person's request back.
+    if (asked && !started && gh) {
+      await say(gh, number, `Demande de ${asked.request.by} : la relecture Lovable n’a pas pu démarrer (erreur notée dans les journaux du service) ; la demander de nouveau la relance.`, log);
+    }
   } finally {
     inFlight.delete(key);
+    const next = pendingAsks.get(key);
+    pendingAsks.delete(key);
+    if (next) setImmediate(() => void consider(next.owner, next.repo, next.number, false, next));
   }
 }
 
@@ -220,25 +283,31 @@ function equalSecret(actual: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-interface Webhook {
-  action?: string;
-  label?: { name?: string };
-  repository?: { name?: string; owner?: { login?: string } };
-  pull_request?: { number?: number };
-  number?: number;
-}
-
 async function handleWebhook(raw: Buffer, event: string): Promise<void> {
   try {
-    if (event !== 'pull_request') return;
-    const payload = JSON.parse(raw.toString('utf8')) as Webhook;
-    if (payload.action !== 'labeled' || payload.label?.name !== RELAY_LABEL) return;
+    if (event !== 'pull_request' && event !== 'issue_comment') return;
+    const payload = JSON.parse(raw.toString('utf8')) as WebhookPayload;
+    const handed = handedOver(event, payload);
+    if (handed) {
+      if (allowed(handed.owner, handed.repo)) await consider(handed.owner, handed.repo, handed.number);
+      return;
+    }
     const owner = payload.repository?.owner?.login;
     const repo = payload.repository?.name;
-    const number = payload.pull_request?.number ?? payload.number;
-    if (owner && repo && typeof number === 'number' && Number.isSafeInteger(number) && number > 0 && allowed(owner, repo)) {
-      await consider(owner, repo, number);
+    if (!owner || !repo || !allowed(owner, repo)) return;
+    const asked = askedBy(event, payload, (await auth.appLogin()).replace(/\[bot\]$/, ''));
+    if (!asked) return;
+    const key = `${asked.owner}/${asked.repo}#${asked.number}`.toLowerCase();
+    const log = (message: string) => logLine(key, message);
+    const gh = new GitHub(await auth.installationToken(asked.owner, asked.repo), asked.owner, asked.repo);
+    // Only someone who can write to the repository asks: anyone else gets no review, no answer, and no
+    // place in the queue.
+    if (!(await canWrite(gh, asked.request.by))) {
+      log(`request ignored: ${asked.request.by} cannot write to the repository`);
+      return;
     }
+    await acknowledge(gh, asked, log);
+    await consider(asked.owner, asked.repo, asked.number, false, asked);
   } catch (error) {
     logLine('webhook', `error: ${errorText(error)}`);
   }

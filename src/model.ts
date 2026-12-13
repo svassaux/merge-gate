@@ -18,8 +18,15 @@ export const COPILOT_WORKFLOW = 'Copilot';
 export const NOTE_MARK = '<!-- merge-gate:unreviewed';
 /** Opens the body of the review the gate had the Lovable relay write: a pull request has at most one. */
 export const LOVABLE_MARK = '<!-- merge-gate:lovable-review';
+/**
+ * The mark of a review a person asked the reviewer app for. Never LOVABLE_MARK: the gate reads that one as the
+ * pull request's one review, and an asked review is an extra reading that replaces nothing.
+ */
+export const ASKED_MARK = '<!-- merge-gate:lovable-asked';
 /** Marks the app's comment recording a relay failure on a head. */
 export const APP_FAILED_MARK = '<!-- lovable-reviewer:failed';
+/** The failure note of an asked review: never APP_FAILED_MARK, which the gate reads as the stand-in's failure. */
+export const ASKED_FAILED_MARK = '<!-- lovable-reviewer:asked-failed';
 /** One repository variable per pull request waiting on Copilot; the scheduled sweep runs only while one exists. */
 export const AWAIT_PREFIX = 'MERGE_GATE_AWAIT_';
 

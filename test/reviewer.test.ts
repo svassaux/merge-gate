@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { appJwt, normalizePem } from '../src/app-auth.ts';
-import { COPILOT_LOGIN, LABEL, LOVABLE_MARK, type Quota } from '../src/model.ts';
-import { RELAY_LABEL, shouldReview, type PrFacts, type Rules } from '../src/reviewer.ts';
+import { ASKED_MARK, COPILOT_LOGIN, LABEL, LOVABLE_MARK, type Quota } from '../src/model.ts';
+import { ASK_LABEL, askedBy, handedOver, mentionsApp, RELAY_LABEL, shouldReview, type PrFacts, type Request, type Rules, type WebhookPayload } from '../src/reviewer.ts';
 
 const NOW = new Date('2026-12-01T12:00:00.000Z');
 const rules: Rules = { appLogin: 'merge-gate-reviewer[bot]', trustedRelayAuthors: ['svassaux'], neverRequestedMin: 60, requestedSilenceMin: 20 };
@@ -11,8 +11,10 @@ const ago = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000);
 const exhausted: Quota = { exhausted: true, overage: false, remaining: 0, overageRemaining: null, resetAt: null };
 const overage: Quota = { exhausted: false, overage: true, remaining: -1, overageRemaining: 100, resetAt: null };
 
+const HEAD = 'a'.repeat(40);
+
 function facts(overrides: Partial<PrFacts> = {}): PrFacts {
-  return { draft: false, labels: [], reviews: [], failedOnHead: false, finalizedAt: ago(60), copilotRequestedAt: null, ...overrides };
+  return { head: HEAD, draft: false, labels: [], reviews: [], failedOnHead: false, finalizedAt: ago(60), copilotRequestedAt: null, ...overrides };
 }
 
 function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
@@ -21,8 +23,8 @@ function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
 
  describe('fallback reviewer', () => {
   it('never reviews again after the app reviewed, even on an older head', () => {
-    // PrFacts deliberately has no head: a marked review of any commit counts.
-    assert.deepEqual(run({ reviews: [{ login: rules.appLogin, body: `${LOVABLE_MARK} head=older -->` }], labels: [RELAY_LABEL] }, exhausted), {
+    // Unasked, a marked review of any commit counts.
+    assert.deepEqual(run({ reviews: [{ login: rules.appLogin, body: `${LOVABLE_MARK} head=older -->`, commit: 'b'.repeat(40) }], labels: [RELAY_LABEL] }, exhausted), {
       review: false,
       reason: 'already reviewed by the app',
     });
@@ -140,6 +142,170 @@ function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
 
   it('waits for a known finalization time or a request', () => {
     assert.equal(run({ finalizedAt: null }).review, false);
+  });
+});
+
+describe('a review a person asks for', () => {
+  const COPILOT_REVIEW = { login: `${COPILOT_LOGIN}[bot]`, body: 'Copilot reviewed.' };
+  const mention: Request = { by: 'svassaux', via: 'mention' };
+  const label: Request = { by: 'svassaux', via: 'label' };
+  const ask = (overrides: Partial<PrFacts>, request: Request) => shouldReview(facts(overrides), NOW, rules, null, request);
+  const asked = { review: true, why: 'asked on the pull request by svassaux', askedBy: 'svassaux' };
+  const done = { review: false, reason: 'already reviewed by the app on this head' };
+  const by = (mark: string, commit: string | null, login = rules.appLogin) => ({ login, body: `${mark} head=${commit} -->`, commit });
+
+  it('reviews over Copilot\'s review, a work draft and a head the relay failed on, and says who asked', () => {
+    for (const request of [mention, label]) {
+      assert.deepEqual(ask({ reviews: [COPILOT_REVIEW] }, request), asked);
+      assert.deepEqual(ask({ draft: true }, request), asked);
+      assert.deepEqual(ask({ failedOnHead: true }, request), asked);
+      // The gate's hand-over label on the pull request changes nothing: a request is a person's.
+      assert.deepEqual(ask({ labels: [RELAY_LABEL, LABEL] }, request), asked);
+    }
+  });
+
+  it('reviews a new head after reviewing an older one, never the same head twice, asked or standing in', () => {
+    for (const mark of [ASKED_MARK, LOVABLE_MARK]) {
+      assert.deepEqual(ask({ reviews: [by(mark, 'b'.repeat(40))] }, mention), asked);
+      assert.deepEqual(ask({ reviews: [by(mark, HEAD)] }, mention), done);
+      assert.deepEqual(ask({ reviews: [by(mark, HEAD)] }, label), done);
+      // A trusted relay author's marked review of this head counts too.
+      assert.deepEqual(ask({ reviews: [by(mark, HEAD, 'svassaux')] }, mention), done);
+    }
+    // A review GitHub gives no commit for is not this head's.
+    assert.deepEqual(ask({ reviews: [by(ASKED_MARK, null)] }, mention), asked);
+  });
+
+  it('counts only the app\'s own marked reviews as done on this head', () => {
+    assert.deepEqual(ask({ reviews: [by(ASKED_MARK, HEAD, 'someone')] }, mention), asked);
+    assert.deepEqual(ask({ reviews: [{ login: rules.appLogin, body: '### Relecture Lovable interrompue', commit: HEAD }] }, mention), asked);
+  });
+
+  it('never lets an asked review stand for the pull request\'s one review', () => {
+    // Unasked, the app still stands in for Copilot on a pull request an asked review already read.
+    assert.equal(run({ reviews: [by(ASKED_MARK, HEAD)], labels: [RELAY_LABEL] }, exhausted).review, true);
+    assert.equal(run({ reviews: [by(LOVABLE_MARK, 'b'.repeat(40))], labels: [RELAY_LABEL] }, exhausted).review, false);
+  });
+});
+
+describe('what asks the app for a review', () => {
+  const SLUG = 'lovable-reviewer';
+
+  it('reads a mention in the comment\'s own words only', () => {
+    for (const body of [
+      '@lovable-reviewer',
+      'relis @lovable-reviewer stp',
+      '@Lovable-Reviewer relis',
+      'cc @lovable-reviewer.',
+      '(@lovable-reviewer)',
+      'line\n@lovable-reviewer',
+      '```\ncode\n```\n@lovable-reviewer',
+      '- item\n    - @lovable-reviewer please',
+      '- item\n\n    - @lovable-reviewer in a loose list',
+      '1. item\n    2. @lovable-reviewer please',
+      'a paragraph\n    continued @lovable-reviewer',
+      '```foo``` @lovable-reviewer\nthanks',
+      '```html\n<!-- a sample\n```\n@lovable-reviewer',
+      '`<!--` opens a comment; @lovable-reviewer please',
+      '<!--\n```\n-->\n@lovable-reviewer',
+      '<!-- template --> @lovable-reviewer',
+      'a lone ` backtick and @lovable-reviewer',
+      '``a` @lovable-reviewer',
+      '> quoted\n\n@lovable-reviewer',
+      '> quoted\n- @lovable-reviewer',
+      '~~~\ncode\n~~~\n@lovable-reviewer',
+      '- item\n\n  ```\n  code\n  ```\n\n  @lovable-reviewer',
+      'a lone `\n\n@lovable-reviewer `b`',
+      '> q\n# @lovable-reviewer',
+      '> q\n---\n@lovable-reviewer',
+      '> q\n<!-- x -->\n@lovable-reviewer',
+      '- item\n\n    - @lovable-reviewer in a sub-item',
+    ]) {
+      assert.equal(mentionsApp(body, SLUG), true, body);
+    }
+    for (const body of [
+      '> @lovable-reviewer relis',
+      '```\n@lovable-reviewer\n```',
+      '~~~\n@lovable-reviewer\n~~~',
+      '```ts\nconst a = 1;\n@lovable-reviewer',
+      '    @lovable-reviewer in an indented code block',
+      'text\n\n    @lovable-reviewer after a blank line',
+      'text\n\n    code\n    @lovable-reviewer still code',
+      '\t@lovable-reviewer',
+      '    - @lovable-reviewer as an indented code block',
+      'text\n\n    - @lovable-reviewer as an indented code block',
+      '> quoted paragraph\n@lovable-reviewer lazily quoted',
+      '``code @lovable-reviewer``',
+      '`a\n@lovable-reviewer b`',
+      '```\nopen fence\n\n@lovable-reviewer',
+      '<!--\n@lovable-reviewer\n-->',
+      '````\n```\n@lovable-reviewer\n````',
+      '~~~\n```\n@lovable-reviewer\n~~~',
+      '`a`` @lovable-reviewer `b',
+      '``a` @lovable-reviewer `b``',
+      'see <!-- @lovable-reviewer --> here',
+      '- item\n\n    ```\n    a\n\n    @lovable-reviewer\n    ```',
+      '- item\n\ntext\n\n    @lovable-reviewer as code once the list ended',
+      '- item\n\n      @lovable-reviewer as code inside the item',
+      '- a\n  - b\n\n        @lovable-reviewer as code inside the sub-item',
+      '- ```\n  @lovable-reviewer\n  ```',
+      '- > @lovable-reviewer quoted inside an item',
+      '1.  > @lovable-reviewer quoted inside a numbered item',
+      '<!-- @lovable-reviewer -->',
+      'run `@lovable-reviewer` to ask',
+      'me@lovable-reviewer.dev',
+      'https://github.com/@lovable-reviewer',
+      '@lovable-reviewer-two',
+      '@lovable-reviewers',
+      'lovable-reviewer',
+      '',
+    ]) {
+      assert.equal(mentionsApp(body, SLUG), false, body);
+    }
+    assert.equal(mentionsApp('@lovable-reviewer', ''), false);
+  });
+
+  const repo = { name: 'garmlink', owner: { login: 'svassaux' } };
+
+  it('takes the ask label added to a pull request, by whoever added it, never the gate\'s hand-over label', () => {
+    const payload: WebhookPayload = { action: 'labeled', label: { name: ASK_LABEL }, sender: { login: 'svassaux' }, repository: repo, pull_request: { number: 240 } };
+    assert.deepEqual(askedBy('pull_request', payload, SLUG), { owner: 'svassaux', repo: 'garmlink', number: 240, request: { by: 'svassaux', via: 'label' } });
+    assert.equal(askedBy('pull_request', { ...payload, label: { name: RELAY_LABEL } }, SLUG), null);
+    assert.equal(askedBy('pull_request', { ...payload, label: { name: 'merge-gate' } }, SLUG), null);
+    assert.equal(askedBy('pull_request', { ...payload, action: 'unlabeled' }, SLUG), null);
+    assert.equal(askedBy('pull_request', { ...payload, sender: { login: 'bad login' } }, SLUG), null);
+  });
+
+  it('takes the gate\'s hand-over label as a hand-over, reviewed by the rules', () => {
+    const payload: WebhookPayload = { action: 'labeled', label: { name: RELAY_LABEL }, sender: { login: 'svassaux' }, repository: repo, pull_request: { number: 240 } };
+    assert.deepEqual(handedOver('pull_request', payload), { owner: 'svassaux', repo: 'garmlink', number: 240 });
+    assert.equal(handedOver('pull_request', { ...payload, label: { name: ASK_LABEL } }), null);
+    assert.equal(handedOver('pull_request', { ...payload, action: 'unlabeled' }), null);
+    assert.equal(handedOver('pull_request', { ...payload, pull_request: { number: -1 } }), null);
+    assert.equal(handedOver('issue_comment', payload), null);
+  });
+
+  it('takes a new comment that mentions the app on a pull request, never on an issue, never a bot\'s', () => {
+    const payload: WebhookPayload = {
+      action: 'created',
+      repository: repo,
+      issue: { number: 240, pull_request: { url: 'x' } },
+      comment: { id: 7, body: '@lovable-reviewer relis', user: { login: 'svassaux', type: 'User' } },
+    };
+    assert.deepEqual(askedBy('issue_comment', payload, SLUG), {
+      owner: 'svassaux',
+      repo: 'garmlink',
+      number: 240,
+      request: { by: 'svassaux', via: 'mention' },
+      commentId: 7,
+    });
+    assert.equal(askedBy('issue_comment', { ...payload, action: 'edited' }, SLUG), null);
+    assert.equal(askedBy('issue_comment', { ...payload, issue: { number: 240 } }, SLUG), null);
+    assert.equal(askedBy('issue_comment', { ...payload, comment: { ...payload.comment, user: { login: 'lovable-reviewer[bot]', type: 'Bot' } } }, SLUG), null);
+    assert.equal(askedBy('issue_comment', { ...payload, comment: { ...payload.comment, body: 'merci' } }, SLUG), null);
+    assert.equal(askedBy('issue_comment', { ...payload, issue: { number: 0, pull_request: {} } }, SLUG), null);
+    assert.equal(askedBy('issue_comment', { ...payload, repository: { name: 'garmlink' } }, SLUG), null);
+    assert.equal(askedBy('pull_request', payload, SLUG), null);
   });
 });
 

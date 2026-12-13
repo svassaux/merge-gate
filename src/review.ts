@@ -1,6 +1,6 @@
 import { anchor, annotate, numbered, pack, reviewable, type Annotated, type FileDiff, type Unit } from './diff.ts';
 import type { Api } from './github.ts';
-import { COPILOT_LOGIN, LOVABLE_MARK, type LovableFailure } from './model.ts';
+import { ASKED_MARK, COPILOT_LOGIN, LOVABLE_MARK, type LovableFailure } from './model.ts';
 import {
   CROSS_SYSTEM,
   crossPrompt,
@@ -367,8 +367,14 @@ async function post(gh: Api, number: number, head: string, threads: Thread[], bo
 export interface ReviewInput {
   number: number;
   head: string;
-  /** Why Copilot did not review, as the gate words it. */
+  /** Why Copilot did not review, as the gate words it; or why the review was asked, when `askedBy` is set. */
   why: string;
+  /**
+   * Who asked for this review on the pull request (a comment mentioning the reviewer app, or its ask label).
+   * An asked review carries ASKED_MARK, which the gate does not count as the pull request's review, and is
+   * written even over Copilot's: only an unasked one gives way when Copilot reviewed meanwhile.
+   */
+  askedBy?: string;
 }
 
 export interface ReviewOptions {
@@ -529,12 +535,14 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       ...(interrupted
         ? [
             '### Relecture Lovable interrompue',
-            `Copilot n’a pas relu cette PR (${input.why}), et le relais Lovable s’est arrêté en cours de relecture (${interrupted === 'credits' ? 'crédits Lovable épuisés' : 'jeton refusé'}) : voici ce qu’il avait trouvé, pour information. Cette relecture ne compte pas comme la revue de la PR.`,
+            `${input.askedBy ? `Relecture demandée sur cette PR par ${input.askedBy}` : `Copilot n’a pas relu cette PR (${input.why})`}, et le relais Lovable s’est arrêté en cours de relecture (${interrupted === 'credits' ? 'crédits Lovable épuisés' : 'jeton refusé'}) : voici ce qu’il avait trouvé, pour information. Cette relecture ne compte pas comme la revue de la PR.`,
           ]
         : [
-            `${LOVABLE_MARK} head=${input.head} -->`,
+            `${input.askedBy ? ASKED_MARK : LOVABLE_MARK} head=${input.head} -->`,
             '### Relecture Lovable',
-            `Copilot n’a pas relu cette PR (${input.why}) : la porte de fusion l’a fait relire par le relais Lovable, payé en crédits Lovable.`,
+            input.askedBy
+              ? `Relecture demandée sur cette PR par ${input.askedBy}, faite par le relais Lovable, payé en crédits Lovable. Elle s’ajoute à la revue de la PR, elle ne la remplace pas.`
+              : `Copilot n’a pas relu cette PR (${input.why}) : la porte de fusion l’a fait relire par le relais Lovable, payé en crédits Lovable.`,
           ]),
       '',
       g.reviewed.length === 0
@@ -545,7 +553,9 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
             '',
             interrupted
               ? '#### Non relus (relais arrêté avant leur lecture)'
-              : '#### Non relus (temps ou relais épuisé avant leur lecture ; la relecture compte quand même comme la revue de la PR)',
+              : input.askedBy
+                ? '#### Non relus (temps ou relais épuisé avant leur lecture)'
+                : '#### Non relus (temps ou relais épuisé avant leur lecture ; la relecture compte quand même comme la revue de la PR)',
             ...fit(unread.map((p) => `- \`${p}\``), LIST_MAX),
           ]
         : []),
@@ -569,10 +579,11 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     log(`Lovable : la tête a bougé pendant la relecture (ou la PR est introuvable), rien n’est posté`);
     return { kind: 'moved' };
   }
-  // Both callers relay only a pull request Copilot never reviewed, on any head: a Copilot review seen
-  // now arrived during the relay, whatever head it names. Every page: the newest review is on the last.
+  // Unasked, both callers relay only a pull request Copilot never reviewed, on any head: a Copilot review
+  // seen now arrived during the relay, whatever head it names. Every page: the newest review is on the last.
+  // A review a person asked for is theirs to have, Copilot's or not.
   const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'];
-  for (let page = 1; ; page++) {
+  for (let page = 1; !input.askedBy; page++) {
     const batch = await gh.rest<{ user?: { login?: string } | null; state?: string }[] | null>('GET', gh.repoPath(`/pulls/${input.number}/reviews?per_page=100&page=${page}`));
     if (batch.status !== 200) break;
     const list = batch.data ?? [];
