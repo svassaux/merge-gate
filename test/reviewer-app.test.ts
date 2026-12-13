@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { gatePullRequest } from '../src/gate.ts';
 import type { Api, Response } from '../src/github.ts';
-import { APP_FAILED_MARK, LABEL, LOVABLE_MARK } from '../src/model.ts';
+import { APP_FAILED_MARK, ASKED_FAILED_MARK, ASKED_MARK, LABEL, LOVABLE_MARK } from '../src/model.ts';
 import { parseSnapshot, SNAPSHOT_QUERY, type RawPullRequest } from '../src/snapshot.ts';
 import { ago, cfg, GREEN, HEAD, held, NOW } from './helpers.ts';
 
@@ -57,13 +57,13 @@ function withReview(login = APP, body = `${LOVABLE_MARK} -->\nReviewed.`, typena
   return pr;
 }
 
-function withFailure(head = HEAD, typename = 'Bot'): RawPullRequest {
+function withFailure(head = HEAD, typename = 'Bot', mark = APP_FAILED_MARK): RawPullRequest {
   const pr = raw();
   pr.comments = {
     nodes: [{
       id: 'failure-comment',
       author: { __typename: typename, login: APP },
-      body: `${APP_FAILED_MARK} head=${head} failure=credits -->\nNo credits left.`,
+      body: `${mark} head=${head} failure=credits -->\nNo credits left.`,
     }],
   };
   return pr;
@@ -143,6 +143,14 @@ describe('reviewer app', () => {
 
   it('does not count an app review without the mark', () => {
     assert.equal(parseSnapshot(withReview(APP, 'Reviewed.'), VIEWER, APP).lovableReview, null);
+  });
+
+  it('does not count a review a person asked the app for: it replaces no review', () => {
+    assert.equal(parseSnapshot(withReview(APP, `${ASKED_MARK} head=${HEAD} -->\nReviewed.`), VIEWER, APP).lovableReview, null);
+  });
+
+  it('does not read an asked review’s failure as the stand-in’s', () => {
+    assert.equal(parseSnapshot(withFailure(HEAD, 'Bot', ASKED_FAILED_MARK), VIEWER, APP).appFailure, null);
   });
 
   it('does not count someone else’s marked review', () => {

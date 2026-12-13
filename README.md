@@ -191,6 +191,34 @@ Measured on 2026-11-19, dry runs on pull requests Copilot had reviewed:
 | filterwise #167 | 17 | 29, no failure | 382 k → 30 k | 263 s | 8 | 3 of 4 (missed: a migration an older one breaks, outside the diff) |
 | merge-gate #5, again, with the build named to the models | 6 (+1 build) | 18, one timeout | 179 k → 31 k | 312 s | 5 | the first run's false "the build is not updated" gone |
 
+### Asking for it on a pull request
+
+Anyone who can write to the repository asks the `lovable-reviewer` app for a review of the current head,
+the way Copilot is asked:
+
+- **a comment that mentions `@lovable-reviewer`** in its own words — not in a quote (its lazy lines
+  included), a code block, a code span or an HTML comment, read by Markdown's rules;
+- **or the `lovable-review` label**. The app takes it off once it has the request, so adding it again asks
+  again. It is not `relay-review`: that one is the gate's hand-over, added with the owner's token, and the
+  app treats it as before (the stand-in, by the rules above).
+
+The app puts 👀 on the comment that asked, then posts its review a few minutes later; a request that
+arrives while the app is busy with the same pull request waits for that work, and one whose head moved
+during the review reviews the new head. It reviews whatever Copilot did, a work draft included, **once
+per head**: asked again on a head it already reviewed (asked or standing in), it says so in a comment and
+spends nothing. Anyone else's request is ignored, without an answer. A request lives in the service's memory
+until its review is posted: a restart in between (a deploy) loses it, and it is asked again by hand; one
+that cannot start (GitHub not answering, say) says so in a comment.
+
+An asked review **replaces nothing**. It carries its own mark, which the gate does not count: the gate
+still asks Copilot on the finalized pull request, and the app still stands in for Copilot when the rules
+above say so. Its threads hold the pull request like anyone's — but nothing wakes the gate when it is
+posted, so on a pull request the gate already opened, the status stays as it was until the next CI run or
+dispatch. A failed asked review says so in its own comment, which the gate does not read either.
+
+The app needs the **Pull request** and **Issue comment** webhook events, and the pull requests (write),
+issues and metadata (read) permissions; the service's `REPOS` variable lists the repositories it serves.
+
 `scripts/lovable-review.ts` runs the review of any pull request by hand and prints the review instead
 of posting it.
 

@@ -105,6 +105,7 @@ var REVIEW_EFFORTS = ["lite", "balanced", "max", "adaptive"];
 var COPILOT_WORKFLOW = "Copilot";
 var NOTE_MARK = "<!-- merge-gate:unreviewed";
 var LOVABLE_MARK = "<!-- merge-gate:lovable-review";
+var ASKED_MARK = "<!-- merge-gate:lovable-asked";
 var APP_FAILED_MARK = "<!-- lovable-reviewer:failed";
 var AWAIT_PREFIX = "MERGE_GATE_AWAIT_";
 var COPILOT_TIMEOUT_MIN = 20;
@@ -821,17 +822,17 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     return [
       ...interrupted ? [
         "### Relecture Lovable interrompue",
-        `Copilot n\u2019a pas relu cette PR (${input2.why}), et le relais Lovable s\u2019est arr\xEAt\xE9 en cours de relecture (${interrupted === "credits" ? "cr\xE9dits Lovable \xE9puis\xE9s" : "jeton refus\xE9"}) : voici ce qu\u2019il avait trouv\xE9, pour information. Cette relecture ne compte pas comme la revue de la PR.`
+        `${input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}` : `Copilot n\u2019a pas relu cette PR (${input2.why})`}, et le relais Lovable s\u2019est arr\xEAt\xE9 en cours de relecture (${interrupted === "credits" ? "cr\xE9dits Lovable \xE9puis\xE9s" : "jeton refus\xE9"}) : voici ce qu\u2019il avait trouv\xE9, pour information. Cette relecture ne compte pas comme la revue de la PR.`
       ] : [
-        `${LOVABLE_MARK} head=${input2.head} -->`,
+        `${input2.askedBy ? ASKED_MARK : LOVABLE_MARK} head=${input2.head} -->`,
         "### Relecture Lovable",
-        `Copilot n\u2019a pas relu cette PR (${input2.why}) : la porte de fusion l\u2019a fait relire par le relais Lovable, pay\xE9 en cr\xE9dits Lovable.`
+        input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}, faite par le relais Lovable, pay\xE9 en cr\xE9dits Lovable. Elle s\u2019ajoute \xE0 la revue de la PR, elle ne la remplace pas.` : `Copilot n\u2019a pas relu cette PR (${input2.why}) : la porte de fusion l\u2019a fait relire par le relais Lovable, pay\xE9 en cr\xE9dits Lovable.`
       ],
       "",
       g.reviewed.length === 0 ? `Rien \xE0 relire : ${g.skipped.length} fichier(s), aucun avec un diff \xE9crit \xE0 la main (verrous, build, binaires, fichiers supprim\xE9s, ou diff trop gros pour que GitHub le montre).` : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input2.head.slice(0, 7)}\` \xB7 ${finals.length} retenue(s) et ${rejected} \xE9cart\xE9e(s) \xE0 la v\xE9rification, ${unverified.length} non v\xE9rifi\xE9e(s), sur ${candidates.length} candidate(s).`,
       ...unread.length > 0 ? [
         "",
-        interrupted ? "#### Non relus (relais arr\xEAt\xE9 avant leur lecture)" : "#### Non relus (temps ou relais \xE9puis\xE9 avant leur lecture ; la relecture compte quand m\xEAme comme la revue de la PR)",
+        interrupted ? "#### Non relus (relais arr\xEAt\xE9 avant leur lecture)" : input2.askedBy ? "#### Non relus (temps ou relais \xE9puis\xE9 avant leur lecture)" : "#### Non relus (temps ou relais \xE9puis\xE9 avant leur lecture ; la relecture compte quand m\xEAme comme la revue de la PR)",
         ...fit(unread.map((p) => `- \`${p}\``), LIST_MAX)
       ] : [],
       ...offThread.length > 0 ? ["", "#### Hors fil (mineures, sans ligne du diff, sur une ligne d\xE9j\xE0 comment\xE9e, au-del\xE0 du plafond de fils, ou refus\xE9es par GitHub)", ...fit(offThread.map(listItem), LIST_MAX)] : [],
@@ -854,7 +855,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     return { kind: "moved" };
   }
   const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, "Copilot"];
-  for (let page = 1; ; page++) {
+  for (let page = 1; !input2.askedBy; page++) {
     const batch = await gh.rest("GET", gh.repoPath(`/pulls/${input2.number}/reviews?per_page=100&page=${page}`));
     if (batch.status !== 200) break;
     const list2 = batch.data ?? [];
