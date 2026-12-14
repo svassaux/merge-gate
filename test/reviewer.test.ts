@@ -2,8 +2,30 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { appJwt, normalizePem } from '../src/app-auth.ts';
-import { ASKED_MARK, COPILOT_LOGIN, LABEL, LOVABLE_MARK, type Quota } from '../src/model.ts';
-import { ASK_LABEL, askedBy, handedOver, mentionsApp, RELAY_LABEL, shouldReview, type PrFacts, type Request, type Rules, type WebhookPayload } from '../src/reviewer.ts';
+import { HttpError, type Api, type Response } from '../src/github.ts';
+import { ASKED_MARK, COPILOT_LOGIN, LABEL, LIST_CUT, LOVABLE_MARK, UNREAD_HEADING, type Quota } from '../src/model.ts';
+import {
+  ASK_LABEL,
+  askedBy,
+  CONTINUE_AFTER_MS,
+  followUp,
+  handedOver,
+  inSlot,
+  Installation,
+  MAX_REVIEWS_ON_HEAD,
+  mentionsApp,
+  RELAY_LABEL,
+  shouldReview,
+  Slots,
+  TOKEN_USE_MS,
+  unreadOnHead,
+  waitingAsk,
+  type Asked,
+  type PrFacts,
+  type Request,
+  type Rules,
+  type WebhookPayload,
+} from '../src/reviewer.ts';
 
 const NOW = new Date('2026-12-01T12:00:00.000Z');
 const rules: Rules = { appLogin: 'merge-gate-reviewer[bot]', trustedRelayAuthors: ['svassaux'], neverRequestedMin: 60, requestedSilenceMin: 20 };
@@ -185,6 +207,334 @@ describe('a review a person asks for', () => {
     // Unasked, the app still stands in for Copilot on a pull request an asked review already read.
     assert.equal(run({ reviews: [by(ASKED_MARK, HEAD)], labels: [RELAY_LABEL] }, exhausted).review, true);
     assert.equal(run({ reviews: [by(LOVABLE_MARK, 'b'.repeat(40))], labels: [RELAY_LABEL] }, exhausted).review, false);
+  });
+
+  describe('asked again on a head whose review left files unread', () => {
+    const PATHS = ['app/(app)/dashboard/[id]/page.tsx', 'src/with space.ts', 'src/ünï.ts'];
+    /** A review of this head the way the app writes it: its mark, a summary, then the list of files nobody read. */
+    const withUnread = (mark: string, unread: string[], login = rules.appLogin) => ({
+      login,
+      commit: HEAD,
+      body: `${mark} head=${HEAD} -->\n### Relecture Lovable\n\nSix fils.\n\n${UNREAD_HEADING} (temps ou relais épuisé avant leur lecture)\n${unread.map((p) => `- \`${p}\``).join('\n')}\n\n#### Comment cette relecture a été faite\n- \`not-a-path\``,
+    });
+    const again = (n: number | string, only: string[]) => ({
+      review: true,
+      why: `asked again on the pull request by svassaux: ${n} file(s) were left unread`,
+      askedBy: 'svassaux',
+      only,
+    });
+
+    it('asks for those files only, whoever asks and whichever mark the review wore', () => {
+      for (const request of [mention, label]) {
+        for (const mark of [ASKED_MARK, LOVABLE_MARK]) {
+          assert.deepEqual(ask({ reviews: [withUnread(mark, PATHS)] }, request), again(3, PATHS));
+        }
+      }
+      // The trusted relay author's marked review stands for the app's, as it does everywhere else.
+      assert.deepEqual(ask({ reviews: [withUnread(LOVABLE_MARK, PATHS, 'svassaux')] }, mention), again(3, PATHS));
+    });
+
+    it('goes by the latest review of this head: a continuation that read them all closes it', () => {
+      const first = withUnread(LOVABLE_MARK, PATHS);
+      const second = withUnread(ASKED_MARK, PATHS.slice(1));
+      const last = { ...by(ASKED_MARK, HEAD) };
+      // GitHub lists the reviews oldest first.
+      assert.deepEqual(ask({ reviews: [first, second] }, mention), again(2, PATHS.slice(1)));
+      assert.deepEqual(ask({ reviews: [first, second, last] }, mention), done);
+      assert.deepEqual(ask({ reviews: [by(LOVABLE_MARK, HEAD), first] }, mention), again(3, PATHS));
+    });
+
+    it('ignores a list written by anyone else, on another head, or in a review the app did not mark', () => {
+      assert.deepEqual(ask({ reviews: [withUnread(ASKED_MARK, PATHS, 'someone')] }, mention), asked);
+      assert.deepEqual(ask({ reviews: [{ ...withUnread(ASKED_MARK, PATHS), commit: 'b'.repeat(40) }] }, mention), asked);
+      assert.deepEqual(ask({ reviews: [{ ...withUnread(ASKED_MARK, PATHS), body: `### Relecture Lovable interrompue\n\n${UNREAD_HEADING}\n- \`src/a.ts\`` }] }, mention), asked);
+    });
+
+    describe('unasked: the continuation of a stand-in review', () => {
+      const continued = (only: string[]) => ({ review: true, why: `continuation of the app's review: ${only.length} file(s) left unread on this head`, only });
+      const reviewed = { review: false, reason: 'already reviewed by the app' };
+
+      it('reads the files the stand-in review of this head left unread, whatever the labels and the quota', () => {
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)], labels: [RELAY_LABEL] }, exhausted), continued(PATHS));
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)] }), continued(PATHS));
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS, 'svassaux')] }), continued(PATHS));
+        // Goes by the latest one: a continuation that read them all ends it.
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS), withUnread(LOVABLE_MARK, PATHS.slice(2))] }), continued(PATHS.slice(2)));
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS), by(LOVABLE_MARK, HEAD)] }), reviewed);
+        // An asked review of the head counts too: what it read is not read again.
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS), by(ASKED_MARK, HEAD)] }), reviewed);
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS), withUnread(ASKED_MARK, PATHS.slice(1))] }), continued(PATHS.slice(1)));
+      });
+
+      it('never over Copilot\'s review, on another head, after a continuation failed, nor past the reviews a head may get', () => {
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS), COPILOT_REVIEW] }), reviewed);
+        assert.deepEqual(run({ reviews: [{ ...withUnread(LOVABLE_MARK, PATHS), commit: 'b'.repeat(40) }] }), reviewed);
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)], stalledOnHead: true }), reviewed);
+        const four = Array.from({ length: MAX_REVIEWS_ON_HEAD }, () => withUnread(LOVABLE_MARK, PATHS));
+        assert.deepEqual(run({ reviews: four }), reviewed);
+        assert.deepEqual(run({ reviews: four.slice(1) }), continued(PATHS));
+        // Neither an asked review's list nor one written by anyone else.
+        assert.equal('only' in run({ reviews: [withUnread(ASKED_MARK, PATHS)], labels: [RELAY_LABEL] }, exhausted), false);
+        assert.equal('only' in run({ reviews: [withUnread(LOVABLE_MARK, PATHS, 'someone')], labels: [RELAY_LABEL] }, exhausted), false);
+      });
+
+      it('never on a pull request its author took back as a work draft, only on one the gate holds as a draft', () => {
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)], draft: true }), reviewed);
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)], draft: true, labels: [RELAY_LABEL] }, exhausted), reviewed);
+        // The gate keeps a finalized pull request draft (its label on) until the review is in.
+        assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)], draft: true, labels: [LABEL] }), continued(PATHS));
+      });
+    });
+
+    it('reads every file after the cut of a list cut for GitHub\'s size limit, asked or not', () => {
+      // The review lists its unread files in path order: the ones the cut left out all sort after the last listed.
+      const cut = (mark: string) => {
+        const r = withUnread(mark, PATHS);
+        return { ...r, body: r.body.replace(`- \`${PATHS[2]}\`\n`, `- \`${PATHS[2]}\`\n${LIST_CUT} 40 de plus, coupée(s) : GitHub limite la taille d’une revue.\n`) };
+      };
+      // Its count is the list's, at least: the files after the cut are not counted.
+      assert.deepEqual(run({ reviews: [cut(LOVABLE_MARK)] }), {
+        review: true,
+        why: `continuation of the app's review: at least 3 file(s) left unread on this head`,
+        only: PATHS,
+        after: PATHS[2],
+      });
+      assert.deepEqual(ask({ reviews: [cut(ASKED_MARK)] }, mention), { ...again('at least 3', PATHS), after: PATHS[2] });
+      // A list that ends on a blank line, or on the next heading, was not cut.
+      assert.equal('after' in run({ reviews: [withUnread(LOVABLE_MARK, PATHS)] }), false);
+    });
+  });
+});
+
+describe('what the service does after a review', () => {
+  const asked: Asked = { owner: 'o', repo: 'r', number: 9, request: { by: 'svassaux', via: 'mention' } };
+  const reviewed = (read: number, unread: number) => ({ kind: 'reviewed' as const, read, unread });
+
+  it('continues an asked review on the files it left unread, two minutes later, while it reads some, up to the rounds a head may get', () => {
+    assert.deepEqual(followUp(reviewed(3, 2), HEAD, asked, false), { again: { asked: { ...asked, queued: true, round: 1, head: HEAD }, after: CONTINUE_AFTER_MS } });
+    assert.deepEqual(followUp(reviewed(3, 2), HEAD, { ...asked, round: MAX_REVIEWS_ON_HEAD - 2, head: HEAD }, false).again?.asked.round, MAX_REVIEWS_ON_HEAD - 1);
+    assert.deepEqual(followUp(reviewed(3, 2), HEAD, { ...asked, round: MAX_REVIEWS_ON_HEAD - 1, head: HEAD }, false), {});
+    // A review that read nothing new, or left nothing unread, is not continued.
+    assert.deepEqual(followUp(reviewed(0, 2), HEAD, asked, false), {});
+    assert.deepEqual(followUp(reviewed(3, 0), HEAD, asked, false), {});
+  });
+
+  it('asks a request anew on the new head when the head moved, never a continuation of it', () => {
+    assert.deepEqual(followUp({ kind: 'moved' }, HEAD, asked, false), { again: { asked: { ...asked, queued: false }, after: 0 } });
+    assert.deepEqual(followUp({ kind: 'moved' }, HEAD, { ...asked, queued: true }, true), { again: { asked: { ...asked, queued: false }, after: 0 } });
+    // A continuation reads what a review of its head left unread: on the new head it would be a whole review
+    // nobody asked for, the request it continues already answered on the head it was made for.
+    for (const round of [1, MAX_REVIEWS_ON_HEAD - 1]) {
+      assert.deepEqual(followUp({ kind: 'moved' }, HEAD, { ...asked, queued: true, round, head: HEAD }, true), {});
+    }
+  });
+
+  it('tells the asker their review failed, and never posts the gate\'s failure for it', () => {
+    assert.deepEqual(followUp({ kind: 'failed', failure: 'credits', threads: 2 }, HEAD, asked, false), { askedFailure: { failure: 'credits', partial: true } });
+    assert.deepEqual(followUp({ kind: 'error', transient: false }, HEAD, asked, false), { askedFailure: { failure: 'unavailable', partial: false } });
+  });
+
+  it('stops the continuations of a head when an asked continuation fails, and tells its asker', () => {
+    // The relay just failed on those very files: the sweep would take them up again unasked, pass after pass.
+    const continuing: Asked = { ...asked, queued: true, round: 1, head: HEAD };
+    assert.deepEqual(followUp({ kind: 'failed', failure: 'unavailable', threads: 0 }, HEAD, continuing, true), {
+      askedFailure: { failure: 'unavailable', partial: false },
+      stall: true,
+    });
+    assert.deepEqual(followUp({ kind: 'error', transient: true }, HEAD, asked, true), { askedFailure: { failure: 'unavailable', partial: false }, stall: true });
+    // A whole review asked for continues nothing: its failure stops nothing.
+    assert.deepEqual(followUp({ kind: 'failed', failure: 'credits', threads: 2 }, HEAD, asked, false), { askedFailure: { failure: 'credits', partial: true } });
+  });
+
+  it('stops the unasked continuations of a head when one fails, without the gate\'s failure comment', () => {
+    // The gate counts the review being continued: a failure comment would open the pull request as unreviewed.
+    assert.deepEqual(followUp({ kind: 'failed', failure: 'unavailable', threads: 0 }, HEAD, undefined, true), { stall: true });
+    assert.deepEqual(followUp({ kind: 'error', transient: true }, HEAD, undefined, true), { stall: true });
+    assert.deepEqual(followUp(reviewed(1, 4), HEAD, undefined, true), {});
+  });
+
+  it('posts the gate\'s failure for a stand-in review that failed, not for a transient error the next sweep retries', () => {
+    assert.deepEqual(followUp({ kind: 'failed', failure: 'token', threads: 0 }, HEAD, undefined, false), { failure: 'token' });
+    assert.deepEqual(followUp({ kind: 'error', transient: false }, HEAD, undefined, false), { failure: 'unavailable' });
+    assert.deepEqual(followUp({ kind: 'error', transient: true }, HEAD, undefined, false), {});
+    assert.deepEqual(followUp({ kind: 'copilot' }, HEAD, undefined, false), {});
+    assert.deepEqual(followUp(reviewed(2, 1), HEAD, undefined, false), {});
+  });
+});
+
+describe('the review slots', () => {
+  it('lets two reviews run at once, starts the third when one ends, and frees a slot once however often it is freed', async () => {
+    const slots = new Slots(2);
+    const first = await slots.take();
+    const second = await slots.take();
+    let third = false;
+    const waiting = slots.take().then((free) => {
+      third = true;
+      return free;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(third, false);
+    first();
+    first();
+    const freeThird = await waiting;
+    assert.equal(third, true);
+    // The double free above gave back one slot, taken by the third: a fourth waits.
+    let fourth = false;
+    void slots.take().then(() => (fourth = true));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fourth, false);
+    second();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fourth, true);
+    freeThird();
+  });
+});
+
+describe('the request waiting for a review in flight', () => {
+  const request: Asked = { owner: 'o', repo: 'r', number: 9, request: { by: 'svassaux', via: 'mention' } };
+  const continuation: Asked = { ...request, queued: true, round: 1, head: HEAD };
+
+  it('keeps a person\'s request over a continuation that comes after it', () => {
+    const waiting: Asked = { ...request, queued: true };
+    assert.equal(waitingAsk(waiting, continuation), waiting);
+  });
+
+  it('lets a request take the place of a continuation or of an earlier request, and waits as one already acknowledged', () => {
+    const other: Asked = { ...request, request: { by: 'someone', via: 'label' } };
+    assert.deepEqual(waitingAsk(undefined, request), { ...request, queued: true });
+    assert.deepEqual(waitingAsk(continuation, request), { ...request, queued: true });
+    assert.deepEqual(waitingAsk({ ...request, queued: true }, other), { ...other, queued: true });
+    assert.deepEqual(waitingAsk(undefined, continuation), continuation);
+    assert.deepEqual(waitingAsk({ ...continuation, round: 2 }, continuation), continuation);
+  });
+});
+
+describe('a review waiting for its slot', () => {
+  const take = (slots: Slots, look: () => Promise<string | null>, stopping = false) => inSlot<string>(slots, 'decided', look, () => stopping);
+
+  it('goes by its decision when a slot is free, and decides again once one frees after a wait', async () => {
+    const slots = new Slots(1);
+    let looks = 0;
+    const look = async () => {
+      looks++;
+      return 'decided again';
+    };
+    const first = await take(slots, look);
+    assert.equal(first?.seen, 'decided');
+    assert.equal(looks, 0);
+    // Every slot taken: Copilot may review, the head move or the pull request close before one frees.
+    const waiting = take(slots, look);
+    first?.release();
+    const second = await waiting;
+    assert.equal(second?.seen, 'decided again');
+    assert.equal(looks, 1);
+    second?.release();
+    assert.equal(slots.full, false);
+  });
+
+  it('gives the slot back when the second look finds nothing to review, fails, or the service stops', async () => {
+    const slots = new Slots(1);
+    let hold = await slots.take();
+    const nothing = take(slots, async () => null);
+    hold();
+    assert.equal(await nothing, null);
+    assert.equal(slots.full, false);
+    hold = await slots.take();
+    const failing = take(slots, async () => {
+      throw new Error('GitHub 502');
+    });
+    hold();
+    await assert.rejects(failing, /GitHub 502/);
+    assert.equal(slots.full, false);
+    assert.equal(await take(slots, async () => 'decided again', true), null);
+    assert.equal(slots.full, false);
+  });
+});
+
+describe('the installation token a review uses', () => {
+  /** A client that answers every call with the token it was made with. */
+  const client = (token: string): Api => ({
+    owner: 'o',
+    repo: 'r',
+    repoPath: (path) => `/repos/o/r${path}`,
+    graphql: async <T>() => token as T,
+    rest: async <T>() => ({ status: 200, data: token as T }),
+  });
+
+  it('keeps a token while it is fresh, and asks for another before using it past TOKEN_USE_MS', async () => {
+    let now = 0;
+    let asked = 0;
+    const gh = new Installation('o', 'r', async () => `token ${++asked}`, client, () => now);
+    assert.equal((await gh.rest('GET', '/x')).data, 'token 1');
+    now = TOKEN_USE_MS - 1;
+    assert.equal((await gh.rest('GET', '/x')).data, 'token 1');
+    // A review that waited hours for its slot reads and posts with a token asked for then, not at its decision.
+    now = 3 * 60 * 60_000;
+    assert.equal((await gh.rest('POST', '/x')).data, 'token 2');
+    assert.equal(await gh.graphql<string>('query', {}), 'token 2');
+    assert.equal(asked, 2);
+  });
+
+  it('asks once for the calls made together, and again after an ask that failed', async () => {
+    let asked = 0;
+    let failing = true;
+    const gh = new Installation(
+      'o',
+      'r',
+      async () => {
+        asked++;
+        if (failing) throw new Error('installation token: 502');
+        return `token ${asked}`;
+      },
+      client,
+      () => 0,
+    );
+    // An outage of the token endpoint passes: the review that needed the token is tried again, never failed.
+    await assert.rejects(gh.rest('GET', '/x'), (error: unknown) => error instanceof HttpError && error.transient && /502/.test(error.message));
+    failing = false;
+    const [a, b] = await Promise.all([gh.rest('GET', '/x'), gh.rest('GET', '/y')]);
+    assert.equal(a.data, 'token 2');
+    assert.equal(b.data, 'token 2');
+    assert.equal(asked, 2);
+  });
+});
+
+describe('the files the script asks to read again', () => {
+  const APP = 'lovable-reviewer[bot]';
+  const listing = (login: string, unread: string[]) => ({
+    user: { login },
+    commit_id: HEAD,
+    body: `${ASKED_MARK} head=${HEAD} -->\n### Relecture Lovable\n\n${UNREAD_HEADING} (temps ou relais épuisé avant leur lecture)\n${unread.map((p) => `- \`${p}\``).join('\n')}\n`,
+  });
+  const other = { user: { login: 'someone' }, commit_id: HEAD, body: 'Bien vu.' };
+  const me: Response<unknown> = { status: 200, data: { login: 'svassaux' } };
+  /** GitHub as the script reads it: the token's login, then the reviews a hundred a page, oldest first. */
+  const github = (user: Response<unknown>, reviews: unknown[], refused?: { page: number; status: number }): Api => ({
+    owner: 'o',
+    repo: 'r',
+    repoPath: (path) => `/repos/o/r${path}`,
+    graphql: async () => {
+      throw new Error('not read');
+    },
+    rest: async <T>(_method: string, path: string) => {
+      if (path === '/user') return user as Response<T>;
+      const page = Number(new URL(path, 'https://api.github.com').searchParams.get('page'));
+      if (refused?.page === page) return { status: refused.status, data: { message: 'refused' } as T };
+      return { status: 200, data: reviews.slice((page - 1) * 100, page * 100) as T };
+    },
+  });
+
+  it('reads the latest list of the head however many pages of reviews come before it, the app\'s or the token\'s', async () => {
+    const reviews = [...Array.from({ length: 3050 }, () => other), listing(APP, ['src/old.ts']), listing('svassaux', ['src/a.ts', 'src/b.ts'])];
+    assert.deepEqual(await unreadOnHead(github(me, reviews), 9, HEAD, APP), { paths: ['src/a.ts', 'src/b.ts'], cut: false });
+    assert.deepEqual(await unreadOnHead(github(me, reviews.slice(0, -1)), 9, HEAD, APP), { paths: ['src/old.ts'], cut: false });
+  });
+
+  it('stops on a login or a page GitHub does not give, rather than read an older list or none', async () => {
+    const reviews = [...Array.from({ length: 150 }, () => other), listing(APP, ['src/a.ts']), listing('svassaux', ['src/b.ts'])];
+    await assert.rejects(unreadOnHead(github({ status: 401, data: { message: 'Bad credentials' } }, reviews), 9, HEAD, APP), /GET \/user: 401/);
+    await assert.rejects(unreadOnHead(github({ status: 200, data: {} }, reviews), 9, HEAD, APP), /no login/);
+    await assert.rejects(unreadOnHead(github(me, reviews, { page: 2, status: 422 }), 9, HEAD, APP), /: 422$/);
   });
 });
 

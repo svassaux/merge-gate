@@ -147,6 +147,15 @@ function splitDiff(diff: string, budget: number): string[] {
 }
 
 /**
+ * The order of paths in a review, and so of its list of unread files: one fixed collation, whatever the
+ * locale of the process (a review written in the gate's job is continued by the reviewer app). Two paths it
+ * calls equal (an é composed or decomposed, which Git tells apart) go by their code units: a list cut between
+ * them would otherwise leave the second out of its continuation, neither listed nor after the cut.
+ */
+const PATH_ORDER = new Intl.Collator('en');
+export const comparePaths = (a: string, b: string): number => PATH_ORDER.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
+
+/**
  * Pack the files into chunks of at most `budget` characters, one relay call each, in path order so a
  * chunk keeps neighbouring files together. A file too large with its content goes without it; a diff
  * too large on its own is split at its hunks, and a hunk too large at its lines, into several units of
@@ -154,7 +163,7 @@ function splitDiff(diff: string, budget: number): string[] {
  */
 export function pack(units: readonly Unit[], budget: number): Unit[][] {
   const fitted: Unit[] = [];
-  for (const u of [...units].sort((a, b) => a.path.localeCompare(b.path))) {
+  for (const u of [...units].sort((a, b) => comparePaths(a.path, b.path))) {
     if (weight(u) <= budget) fitted.push(u);
     else if (weight({ ...u, content: null }) <= budget) fitted.push({ ...u, content: null });
     else {

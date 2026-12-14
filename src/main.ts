@@ -4,10 +4,28 @@ import { GitHub } from './github.ts';
 import { REVIEW_EFFORTS, type Config, type ReviewEffort } from './model.ts';
 import { LovableRelay } from './relay.ts';
 import { targets, type Event } from './targets.ts';
+import { LOVABLE_RUN_MIN } from './verdict.ts';
 
 const input = (name: string) => (process.env[`INPUT_${name.toUpperCase()}`] ?? '').trim();
 const list = (value: string) => value.split(/[\s,]+/).filter(Boolean);
 const isEffort = (value: string): value is ReviewEffort => (REVIEW_EFFORTS as readonly string[]).includes(value);
+/**
+ * A review the gate's own job runs starts no call past this, counted from the start of this step (the steps
+ * before it take seconds): the job is killed at LOVABLE_RUN_MIN (its timeout), and the last calls (135 s each
+ * at most, and 25 s of waits after a 429) and the post must fit before. Its last five minutes are the
+ * verification's (ACTIONS_RESERVE): the search gets the rest, what the pull requests decided before it left.
+ * What a review leaves unread is listed; where the reviewer app is installed and the job posts as one of its
+ * trusted relay authors (TRUSTED_RELAY_AUTHORS), the app continues it, never this job.
+ */
+const ACTIONS_CEILING = (LOVABLE_RUN_MIN - 5) * 60_000;
+const ACTIONS_RESERVE = 5 * 60_000;
+/**
+ * A review left less search than this waits for a later run, where it has all of it: the pull request stays
+ * held, awaited. One that searched seconds would read nothing, fail, and open the pull request unreviewed.
+ */
+const ACTIONS_MIN_SEARCH = (ACTIONS_CEILING - ACTIONS_RESERVE) / 2;
+/** When this step started: what the pull requests decided before the relay's took is counted. */
+const STARTED = Date.now();
 
 async function main(): Promise<void> {
   const token = input('token');
@@ -46,8 +64,13 @@ async function main(): Promise<void> {
   // A sweep may hold several pull requests the relay should review: one a run, the next run takes the next.
   const relayTurn = { taken: false };
   for (const n of numbers) {
+    // The pull requests decided before this one took their share of the job's time: a review gets what is left,
+    // and too little of it leaves the review to the next run. Only for a job that reviews itself: one that hands
+    // over to the app, or has no relay, never reviews here and says so in its own words.
+    const ceiling = ACTIONS_CEILING - (Date.now() - STARTED);
+    if (relay && reviewerApp === '' && ceiling - ACTIONS_RESERVE < ACTIONS_MIN_SEARCH) relayTurn.taken = true;
     try {
-      console.log(await gatePullRequest(gh, n, cfg, runUrl, { relay, relayTurn, review: { log: (line) => console.log(line) } }));
+      console.log(await gatePullRequest(gh, n, cfg, runUrl, { relay, relayTurn, review: { log: (line) => console.log(line), limits: { ceiling, reserve: ACTIONS_RESERVE } } }));
     } catch (err) {
       failed = true;
       console.log(`::error title=merge-gate #${n}::${err instanceof Error ? err.message : String(err)}`);
