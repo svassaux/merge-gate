@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { anchor, annotate } from '../src/diff.ts';
 import type { Api, Response } from '../src/github.ts';
-import { ASKED_MARK, LOVABLE_MARK } from '../src/model.ts';
+import { ASKED_MARK, LOVABLE_MARK, unreadPaths } from '../src/model.ts';
 import { VERDICTS_SCHEMA } from '../src/prompts.ts';
 import { RelayError, type JsonAnswer, type JsonRequest, type Relay } from '../src/relay.ts';
 import { DEEP, reviewWithLovable, SECOND, WIDE, type ReviewOptions } from '../src/review.ts';
@@ -86,12 +86,15 @@ interface Proposed {
 }
 
 /**
- * A relay whose finders propose `findings` (the deep model only, so each is proposed once) and whose
- * verifier keeps every candidate whose title does not say "reject". `fail` throws for a call it names.
+ * A relay whose finders propose `findings` (one model only, the deep one unless `finder` says otherwise, so
+ * each is proposed once) and whose verifier keeps every candidate whose title does not say "reject". `fail`
+ * throws for a call it names; `onCall` lets a test move its clock as the calls take their time.
  */
 class FakeRelay implements Relay {
-  readonly calls: { model: string; effort: string | null; verify: boolean; user: string }[] = [];
+  readonly calls: { model: string; effort: string | null; verify: boolean; user: string; system: string }[] = [];
   findings: Proposed[] = [];
+  finder: string = DEEP.id;
+  onCall: () => void = () => undefined;
   fail: (req: JsonRequest, n: number) => RelayError | null = () => null;
   /** What a search answers instead of its findings, call by call: valid JSON off the schema. */
   offSchema: ((n: number) => unknown) | null = null;
@@ -100,13 +103,14 @@ class FakeRelay implements Relay {
 
   async json<T>(req: JsonRequest): Promise<JsonAnswer<T>> {
     const verify = req.schema === VERDICTS_SCHEMA;
-    this.calls.push({ model: req.model, effort: req.effort, verify, user: req.user });
+    this.calls.push({ model: req.model, effort: req.effort, verify, user: req.user, system: req.system });
+    this.onCall();
     const error = this.fail(req, this.calls.length);
     if (error) throw error;
     const done = (value: unknown) => ({ value: value as T, usage: { prompt: 100, completion: 10, reasoning: 5 }, model: req.model, ms: 1000 });
     if (!verify) {
       if (this.offSchema) return done(this.offSchema(this.calls.length));
-      const findings = req.model === DEEP.id && !req.system.includes('across files') ? this.findings : [];
+      const findings = req.model === this.finder && !req.system.includes('across files') ? this.findings : [];
       return done({
         findings: findings.map((f) => ({ path: real.path, category: 'logic', explanation: `Because ${f.title}.`, fix: 'Fix it.', ...f })),
       });
@@ -259,7 +263,8 @@ describe('the Lovable review', () => {
     const gh = new FakeRepo();
     const relay = new FakeRelay();
     relay.findings = [{ line: ADDED[0]!, severity: 'high', title: 'found before the stop' }];
-    // The deep model answers the one chunk, then every call says no credit: no verification runs.
+    relay.finder = WIDE.id;
+    // The first reader answers the one chunk, then every call says no credit: no verification runs.
     relay.fail = (_req, n) => (n > 1 ? new RelayError('credits', 402, 'relais 402') : null);
     const outcome = await review(gh, relay, { ...options, limits: { concurrency: 1 } });
     assert.deepEqual(outcome.kind === 'failed' && [outcome.failure, outcome.threads], ['credits', 1]);
@@ -276,7 +281,10 @@ describe('the Lovable review', () => {
     gh.files.push({ filename: 'src/zz-extra.ts', status: 'added', patch: `@@ -0,0 +1,800 @@\n${lines.join('\n')}` });
     const relay = new FakeRelay();
     relay.findings = [{ line: ADDED[0]!, severity: 'high', title: 'found before the stop' }];
-    relay.fail = (req) => (req.user.includes('export const a799') ? new RelayError('credits', 402, 'relais 402') : null);
+    relay.finder = WIDE.id;
+    // The fast reader fails on the second chunk without stopping anything; the deep one, asked in its place, is out of credit.
+    relay.fail = (req) =>
+      !req.user.includes('export const a799') ? null : req.model === WIDE.id ? new RelayError('error', 500, 'relais 500') : new RelayError('credits', 402, 'relais 402');
     const outcome = await review(gh, relay, { ...options, limits: { concurrency: 1 } });
     assert.equal(outcome.kind === 'failed' && outcome.failure, 'credits');
     const body = gh.posted[0]?.body ?? '';
@@ -423,5 +431,125 @@ describe('the Lovable review', () => {
     assert.equal(outcome.kind, 'reviewed');
     assert.equal(relay.calls.length, 0);
     assert.match(gh.posted[0]?.body ?? '', /Rien à relire/);
+  });
+});
+
+/** A file that fills a chunk of its own under a 1,500-character limit: twenty-five added lines, each carrying its number. */
+const filler = (filename: string, n: number) => ({
+  filename,
+  status: 'added',
+  patch: `@@ -0,0 +1,25 @@\n${Array.from({ length: 25 }, (_, k) => `+export const marker${n}_${k} = ${k};`).join('\n')}`,
+});
+/** Whether a call showed the model file number `n`. */
+const showed = (call: { user: string }, n: number) => call.user.includes(`marker${n}_0 `);
+const SMALL = { chunk: 1_500 };
+
+describe('the Lovable review reads every file', () => {
+  it('gives every chunk a first reader before any gets a second: a search the clock cuts short leaves no file unread', async () => {
+    // garmlink #237 (2026-12-14): 41 chunks, each read by two families in turn; the six minutes ran out on the
+    // sixteenth and the files of the other twenty-five were never read, under a review that counted.
+    const gh = new FakeRepo();
+    gh.files = Array.from({ length: 11 }, (_, n) => filler(`src/f${n}.ts`, n));
+    const relay = new FakeRelay();
+    let t = 0;
+    relay.onCall = () => (t += 45_000);
+    const outcome = await review(gh, relay, { clock: () => t, limits: { concurrency: 1, ...SMALL } });
+    assert.equal(outcome.kind, 'reviewed');
+    // The eleven first readers take 8 min 15 s: past the six minutes of the second opinions (none was started;
+    // the old order spent the six minutes reading the first chunks twice and left the others without a reader),
+    // within the nine of the first readers.
+    assert.equal(relay.calls.length, 11);
+    assert.ok(relay.calls.every((c) => c.model === WIDE.id));
+    for (let n = 0; n < 11; n++) assert.equal(relay.calls.filter((c) => showed(c, n)).length, 1, `file ${n} read once`);
+    const body = gh.posted[0]?.body ?? '';
+    assert.match(body, /11 fichier\(s\) relu\(s\) en 11 lot\(s\)/);
+    assert.doesNotMatch(body, /Non relus/);
+  });
+
+  it('lets the first readers run past the search deadline, which only the second opinions obey', async () => {
+    const gh = new FakeRepo();
+    gh.files = Array.from({ length: 4 }, (_, n) => filler(`src/f${n}.ts`, n));
+    const relay = new FakeRelay();
+    let t = 0;
+    relay.onCall = () => (t += 60_000);
+    const outcome = await review(gh, relay, { clock: () => t, limits: { concurrency: 1, find: 60_000, cover: 9 * 60_000, ...SMALL } });
+    assert.equal(outcome.kind, 'reviewed');
+    // Four minutes of first readers, past the one minute the second opinions had: no second opinion was started.
+    assert.equal(relay.calls.length, 4);
+    assert.ok(relay.calls.every((c) => c.model === WIDE.id));
+    assert.doesNotMatch(gh.posted[0]?.body ?? '', /Non relus/);
+  });
+
+  it('asks the deep family in the fast one\'s place when it fails, and never asks it twice on a chunk', async () => {
+    const gh = new FakeRepo();
+    gh.files = Array.from({ length: 3 }, (_, n) => filler(`src/f${n}.ts`, n));
+    const relay = new FakeRelay();
+    relay.fail = (req) => (req.model === WIDE.id ? new RelayError('error', 500, 'relais 500') : null);
+    const outcome = await review(gh, relay, { ...options, limits: { concurrency: 1, ...SMALL } });
+    assert.equal(outcome.kind, 'reviewed');
+    assert.doesNotMatch(gh.posted[0]?.body ?? '', /Non relus/);
+    const deep = relay.calls.filter((c) => c.model === DEEP.id);
+    // One deep call a chunk (the stand-in), plus the whole diff once; the depth pass skipped what it had read.
+    assert.equal(deep.filter((c) => !c.system.includes('across files')).length, 3);
+    assert.equal(deep.filter((c) => c.system.includes('across files')).length, 1);
+    assert.equal(relay.calls.filter((c) => c.model === SECOND.id).length, 3);
+    // The count says what was done: three first readers, the whole diff, three third readers; the three deep reads skipped are not counted.
+    assert.match(gh.posted[0]?.body ?? '', /7 recherche\(s\) faite\(s\) sur 10/);
+  });
+
+  it('names the files nobody could read, and unreadPaths reads exactly those back from the review', async () => {
+    const names = ['app/(app)/dashboard/[id]/page.tsx', 'src/with space.ts', 'src/ünï.ts', 'src/a$b.ts'];
+    for (const askedBy of [undefined, 'svassaux']) {
+      const gh = new FakeRepo();
+      gh.files = [filler('src/read.ts', 0), ...names.map((name, i) => filler(name, i + 1))];
+      const relay = new FakeRelay();
+      // Every model fails on the four last files; the first reads fine.
+      relay.fail = (req) => (/marker[1-4]_0 /.test(req.user) ? new RelayError('error', 500, 'relais 500') : null);
+      const outcome = await reviewWithLovable(gh, relay, { number: 9, head: HEAD, why: 'crédits épuisés', ...(askedBy ? { askedBy } : {}) }, { ...options, limits: { concurrency: 1, ...SMALL } });
+      assert.equal(outcome.kind, 'reviewed');
+      const body = gh.posted[0]?.body ?? '';
+      assert.deepEqual([...unreadPaths(body)].sort(), [...names].sort());
+    }
+  });
+
+  it('reads back the files a cut list kept, and none of its closing line', async () => {
+    const gh = new FakeRepo();
+    // Long paths, so that the list passes the 15,000 characters a review body keeps for it.
+    const long = (n: number) => `src/${'d'.repeat(60)}/file-${String(n).padStart(3, '0')}.ts`;
+    gh.files = [filler('src/read.ts', 0), ...Array.from({ length: 400 }, (_, n) => filler(long(n), n + 1))];
+    const relay = new FakeRelay();
+    relay.fail = (req) => (/marker\d+_0 /.test(req.user) && !showed(req, 0) ? new RelayError('error', 500, 'relais 500') : null);
+    const outcome = await review(gh, relay, { ...options, limits: { concurrency: 3, ...SMALL } });
+    assert.equal(outcome.kind, 'reviewed');
+    const body = gh.posted[0]?.body ?? '';
+    assert.match(body, /et \d+ de plus, coupée\(s\)/);
+    const unread = unreadPaths(body);
+    assert.ok(unread.length > 100 && unread.length < 400, `${unread.length} paths read back`);
+    assert.ok(unread.every((p) => /^src\/d{60}\/file-\d{3}\.ts$/.test(p)), 'no closing line among them');
+  });
+
+  it('reads only the files it is told were unread, and not the whole diff again', async () => {
+    const gh = new FakeRepo();
+    gh.files = Array.from({ length: 3 }, (_, n) => filler(`src/f${n}.ts`, n));
+    const relay = new FakeRelay();
+    const outcome = await reviewWithLovable(gh, relay, { number: 9, head: HEAD, why: 'asked again', askedBy: 'svassaux', only: ['src/f1.ts'] }, { ...options, limits: { concurrency: 1, ...SMALL } });
+    assert.equal(outcome.kind, 'reviewed');
+    assert.ok(relay.calls.length > 0);
+    // Only file 1's lines reach a model, and no whole-diff call is made: the first review did it.
+    assert.ok(relay.calls.every((c) => showed(c, 1) && !showed(c, 0) && !showed(c, 2)));
+    assert.ok(relay.calls.every((c) => !c.system.includes('across files')));
+    const body = gh.posted[0]?.body ?? '';
+    assert.ok(body.startsWith(`${ASKED_MARK} head=${HEAD} -->`), body);
+    assert.match(body, /Suite d’une relecture précédente\*\* : seuls les 1 fichier\(s\)/);
+    assert.match(body, /1 fichier\(s\) relu\(s\) en 1 lot\(s\)/);
+  });
+
+  it('says so, and reads nothing, when none of the files it was told about is in the diff any more', async () => {
+    const gh = new FakeRepo();
+    const relay = new FakeRelay();
+    const outcome = await reviewWithLovable(gh, relay, { number: 9, head: HEAD, why: 'asked again', askedBy: 'svassaux', only: ['src/gone.ts'] }, options);
+    assert.equal(outcome.kind, 'reviewed');
+    assert.equal(relay.calls.length, 0);
+    assert.match(gh.posted[0]?.body ?? '', /aucun des fichiers non relus ne figure plus dans le diff/);
   });
 });

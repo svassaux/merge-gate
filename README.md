@@ -145,10 +145,14 @@ asked about until 20 minutes of silence, even when the included quota is spent. 
   characters, one call each; a diff too long for one is split at its hunks, and a hunk at its lines. The diff carries
   the new file's line numbers, so a model cites the line a comment goes on instead of counting. The
   repository's `.github/copilot-instructions.md`, `AGENTS.md` and `CLAUDE.md` go with every call.
-- **Search.** Each chunk is read by two model families, GPT-6.1 terra at high effort and Gemini 4
-  argon at medium, then by GPT-6.1 sol while time remains; the whole diff once more for what only
-  shows across files (claims of the description, a change made on one path and not its twin). The
-  checklist is the workspace's `pr-reviewer` one, calibrated on 622 Copilot threads.
+- **Search.** Coverage first, then depth (2026-12-14: on a 41-chunk pull request the old order, two
+  families on a chunk before the next, ran out of its six minutes on the sixteenth and left the files of
+  the other twenty-five unread). Every chunk gets a first reader before any gets a second: Gemini 4 argon
+  at medium, GPT-6.1 terra at high effort in its place when that fails, and these first readers have
+  nine minutes, not six. Then, while time remains: terra on each chunk it has not read, the whole diff
+  once for what only shows across files (claims of the description, a change made on one path and not
+  its twin), and GPT-6.1 sol on each chunk. The checklist is the workspace's `pr-reviewer` one,
+  calibrated on 622 Copilot threads.
 - **Verification.** Every candidate is checked against the code of its chunk by GPT-6.1 terra
   (Gemini in its place when it fails), which keeps it, rejects it or merges duplicates, and writes the
   final comment. Only a verdict that says no rejects: an important candidate left unjudged — time ran
@@ -169,7 +173,7 @@ asked about until 20 minutes of silence, even when the included quota is spent. 
 
 The relay is Lovable's hosting behind Cloudflare: a call it has not answered in about 126 s never
 will (524). Hence many bounded calls, each one effort lower after a timeout, at most three at once;
-no search call starts after 6 minutes, no verification call after 12, and the job's timeout is 20
+no first reader starts after 9 minutes, no other search call after 6, no verification call after 12, and the job's timeout is 20
 minutes, so a run has the relay review one pull request at most; another one waits, held, for a
 later run ("relecture Lovable à venir"). Other runs know a review is in flight by the "Lovable relit"
 status the reviewing run writes before starting, younger than that timeout, and leave it as it is. In
@@ -205,8 +209,11 @@ the way Copilot is asked:
 The app puts 👀 on the comment that asked, then posts its review a few minutes later; a request that
 arrives while the app is busy with the same pull request waits for that work, and one whose head moved
 during the review reviews the new head. It reviews whatever Copilot did, a work draft included, **once
-per head**: asked again on a head it already reviewed (asked or standing in), it says so in a comment and
-spends nothing. Anyone else's request is ignored, without an answer. A request lives in the service's memory
+per head** — with one continuation: when the head's latest review of the app names files under « Non
+relus » (time or the relay ran out before their reading), asking again reads only those, in a review of
+its own mark that says so and skips the whole-diff pass the first one made, so no thread is posted
+twice. Asked again on a head it read whole (asked or standing in), it says so in a comment and spends
+nothing. Anyone else's request is ignored, without an answer. A request lives in the service's memory
 until its review is posted: a restart in between (a deploy) loses it, and it is asked again by hand; one
 that cannot start (GitHub not answering, say) says so in a comment.
 
@@ -220,7 +227,7 @@ The app needs the **Pull request** and **Issue comment** webhook events, and the
 issues and metadata (read) permissions; the service's `REPOS` variable lists the repositories it serves.
 
 `scripts/lovable-review.ts` runs the review of any pull request by hand and prints the review instead
-of posting it.
+of posting it; `--unread` reads only the files the latest review of the app on that head left unread.
 
 **Never on a repository that holds customers' data**: the relay sends the diff and the files to
 Lovable's AI gateway. Code alone may go — Melba's included, since 2026-11-19.

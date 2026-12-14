@@ -1,6 +1,7 @@
 import { anchor, annotate, numbered, pack, reviewable, type Annotated, type FileDiff, type Unit } from './diff.ts';
 import type { Api } from './github.ts';
-import { ASKED_MARK, COPILOT_LOGIN, LOVABLE_MARK, type LovableFailure } from './model.ts';
+import { ASKED_MARK, COPILOT_LOGIN, LOVABLE_MARK, UNREAD_HEADING, type LovableFailure } from './model.ts';
+import { ASK_LABEL } from './reviewer.ts';
 import {
   CROSS_SYSTEM,
   crossPrompt,
@@ -50,7 +51,12 @@ export interface Limits {
   cross: number;
   /** Relay calls at once: Lovable's terms ask for moderate, personal rates. */
   concurrency: number;
-  /** From the start of the review: no search call starts past this, no verification call past `verify`. */
+  /**
+   * From the start of the review: no call that gives a chunk its first reader starts past this. A chunk no
+   * model read is a gap in the review, a second opinion is not: that is why it outlasts `find`.
+   */
+  cover: number;
+  /** From the start of the review: no other search call starts past this, no verification call past `verify`. */
   find: number;
   verify: number;
   /** Threads one review opens at most; the rest goes into its body. */
@@ -63,6 +69,7 @@ export const LIMITS: Limits = {
   chunk: 36_000,
   cross: 90_000,
   concurrency: 3,
+  cover: 9 * 60_000,
   find: 6 * 60_000,
   verify: 12 * 60_000,
   threads: 25,
@@ -285,13 +292,15 @@ class Session {
     return null;
   }
 
-  /** Runs the tasks in order, a few at a time; none starts past `deadline` or after a fatal answer. */
-  async run(tasks: (() => Promise<void>)[], deadline: number): Promise<number> {
+  /**
+   * Runs the tasks in order, a few at a time; none starts past `deadline` or after a fatal answer. Returns
+   * how many did their work: a task that finds nothing left to do answers 'skipped'.
+   */
+  async run(tasks: (() => Promise<void | 'skipped'>)[], deadline: number): Promise<number> {
     let started = 0;
     await each(tasks, this.#concurrency, async (task) => {
       if (this.fatal || this.#clock() >= deadline) return;
-      started++;
-      await task();
+      if ((await task()) !== 'skipped') started++;
     });
     return started;
   }
@@ -375,6 +384,11 @@ export interface ReviewInput {
    * written even over Copilot's: only an unasked one gives way when Copilot reviewed meanwhile.
    */
   askedBy?: string;
+  /**
+   * The continuation of a review that left files unread: only these paths are read, and the whole-diff pass
+   * is not run again (the first review did it). What the first review found stays its own threads.
+   */
+  only?: readonly string[];
 }
 
 export interface ReviewOptions {
@@ -394,19 +408,28 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   const g = await gather(gh, input.number, input.head);
   if (!g) return { kind: 'moved' };
 
-  const chunks = pack(g.units, limits.chunk);
+  // A continuation reads the files an earlier review left unread and nothing else; the models still see the
+  // names of all the pull request's files.
+  const scope = input.only ? new Set(input.only) : null;
+  const targets = scope ? g.reviewed.filter((r) => scope.has(r.path)) : g.reviewed;
+  const chunks = pack(scope ? g.units.filter((u) => scope.has(u.path)) : g.units, limits.chunk);
   const allFiles = g.reviewed.map((r) => r.path);
   const chunkTexts: ChunkText[] = chunks.map((units, i) => ({ part: `part ${i + 1} of ${chunks.length}`, allFiles, files: units }));
   const session = new Session(relay, clock, log, limits.concurrency);
-  log(`Lovable : ${g.reviewed.length} fichier(s) en ${chunks.length} lot(s), ${g.skipped.length} ignoré(s)`);
+  log(`Lovable : ${targets.length} fichier(s) en ${chunks.length} lot(s), ${g.skipped.length} ignoré(s)${scope ? ' (suite : les fichiers non relus)' : ''}`);
 
-  // Search: each chunk by two families, the whole diff once, then a third reader while time remains.
+  // Search. Coverage first: every chunk gets a first reader before any gets a second (2026-12-14, garmlink
+  // #237: 41 chunks each read by two families in turn, the six minutes ran out on the sixteenth and the
+  // files of the other twenty-five were never read). Then depth, while time remains: the deep family on
+  // each chunk it has not read, the whole diff once, the third reader.
   const candidates: Candidate[] = [];
   let finders = 0;
   /** The chunks at least one model read: the files of any other go into the review as not read. */
   const read = new Set<number>();
-  const find = (spec: ModelSpec, task: string, system: string, user: string, chunk: number | null) => async () => {
-    const a = await session.ask<{ findings?: unknown[] } | null>(spec, task, system, user, FINDINGS_SCHEMA, t0 + limits.find);
+  /** The chunks the deep family read, so that the depth pass does not ask it twice. */
+  const deepRead = new Set<number>();
+  const find = (spec: ModelSpec, task: string, system: string, user: string, chunk: number | null, by: number) => async () => {
+    const a = await session.ask<{ findings?: unknown[] } | null>(spec, task, system, user, FINDINGS_SCHEMA, t0 + by);
     // Only a list of findings is a search done, an empty one included: an answer off the schema read nothing.
     const found = a?.value?.findings;
     if (!Array.isArray(found)) {
@@ -414,25 +437,37 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       return;
     }
     finders++;
-    if (chunk !== null) read.add(chunk);
+    if (chunk !== null) {
+      read.add(chunk);
+      if (spec.id === DEEP.id) deepRead.add(chunk);
+    }
     for (const raw of found) {
       const f = asFinding(raw);
       if (f) candidates.push({ ...f, id: candidates.length + 1, by: spec.label });
     }
   };
-  const searches: (() => Promise<void>)[] = [];
-  chunkTexts.forEach((c, i) => {
+  const coverBy = Math.max(limits.cover, limits.find);
+  /** The fast family on a chunk, the deep one in its place when that fails: a chunk with no reader is a gap. */
+  const coverage = chunkTexts.map((c, i) => async () => {
     const user = finderPrompt(g.text, c);
-    searches.push(find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, user, i), find(WIDE, `lot ${i + 1}`, FINDER_SYSTEM, user, i));
-    if (i === 0 && g.reviewed.length > 1) {
-      const per = Math.floor(limits.cross / g.reviewed.length);
-      const cutDiffs = g.reviewed.some((r) => r.ann.text.length > per);
-      const diffs = g.reviewed.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}\n[… cut]` : r.ann.text }));
-      searches.push(find(DEEP, 'transversal', CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs), null));
-    }
+    await find(WIDE, `lot ${i + 1}`, FINDER_SYSTEM, user, i, coverBy)();
+    if (!read.has(i)) await find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, user, i, coverBy)();
   });
-  chunkTexts.forEach((c, i) => searches.push(find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i)));
-  const searched = await session.run(searches, t0 + limits.find);
+  const depth: (() => Promise<void | 'skipped'>)[] = [];
+  if (!scope && g.reviewed.length > 1) {
+    const per = Math.floor(limits.cross / g.reviewed.length);
+    const cutDiffs = g.reviewed.some((r) => r.ann.text.length > per);
+    const diffs = g.reviewed.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}\n[… cut]` : r.ann.text }));
+    depth.push(find(DEEP, 'transversal', CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs), null, limits.find));
+  }
+  chunkTexts.forEach((c, i) =>
+    depth.push(async () => {
+      if (deepRead.has(i)) return 'skipped';
+      await find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, limits.find)();
+    }),
+  );
+  chunkTexts.forEach((c, i) => depth.push(find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, limits.find)));
+  const searched = (await session.run(coverage, t0 + coverBy)) + (await session.run(depth, t0 + limits.find));
 
   if (chunks.length > 0 && finders === 0) {
     const failure: LovableFailure = session.fatal?.kind === 'credits' ? 'credits' : session.fatal?.kind === 'token' ? 'token' : 'unavailable';
@@ -544,18 +579,22 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
               ? `Relecture demandée sur cette PR par ${input.askedBy}, faite par le relais Lovable, payé en crédits Lovable. Elle s’ajoute à la revue de la PR, elle ne la remplace pas.`
               : `Copilot n’a pas relu cette PR (${input.why}) : la porte de fusion l’a fait relire par le relais Lovable, payé en crédits Lovable.`,
           ]),
+      ...(scope
+        ? ['', `**Suite d’une relecture précédente** : seuls les ${targets.length} fichier(s) qu’elle n’avait pas relus sont lus ici ; ses remarques restent dans ses propres fils.`]
+        : []),
       '',
-      g.reviewed.length === 0
-        ? `Rien à relire : ${g.skipped.length} fichier(s), aucun avec un diff écrit à la main (verrous, build, binaires, fichiers supprimés, ou diff trop gros pour que GitHub le montre).`
+      targets.length === 0
+        ? scope
+          ? 'Rien à relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR.'
+          : `Rien à relire : ${g.skipped.length} fichier(s), aucun avec un diff écrit à la main (verrous, build, binaires, fichiers supprimés, ou diff trop gros pour que GitHub le montre).`
         : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input.head.slice(0, 7)}\` · ${finals.length} retenue(s) et ${rejected} écartée(s) à la vérification, ${unverified.length} non vérifiée(s), sur ${candidates.length} candidate(s).`,
       ...(unread.length > 0
         ? [
             '',
+            // The items follow the heading with no blank line between: `unreadPaths` reads them back from here.
             interrupted
-              ? '#### Non relus (relais arrêté avant leur lecture)'
-              : input.askedBy
-                ? '#### Non relus (temps ou relais épuisé avant leur lecture)'
-                : '#### Non relus (temps ou relais épuisé avant leur lecture ; la relecture compte quand même comme la revue de la PR)',
+              ? `${UNREAD_HEADING} (relais arrêté avant leur lecture)`
+              : `${UNREAD_HEADING} (temps ou relais épuisé avant leur lecture ; redemander la relecture — commentaire \`@lovable-reviewer\` ou étiquette \`${ASK_LABEL}\` — relit seulement ceux-là${input.askedBy ? '' : ' ; la relecture compte quand même comme la revue de la PR'})`,
             ...fit(unread.map((p) => `- \`${p}\``), LIST_MAX),
           ]
         : []),
@@ -564,8 +603,8 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       '',
       '<details><summary>Comment cette relecture a été faite</summary>',
       '',
-      `- ${g.reviewed.length} fichier(s) relu(s) en ${chunks.length} lot(s), avec leur contenu entier quand il tient dans un appel${g.skipped.length > 0 ? ` ; ${g.skipped.length} ignoré(s) : ${skipped}` : ''}.`,
-      `- Recherche : chaque lot par ${DEEP.label} et ${WIDE.label}, puis ${SECOND.label} tant que le temps le permet, et une passe transversale sur le diff entier — ${searched} recherche(s) lancée(s) sur ${searches.length}.`,
+      `- ${targets.length} fichier(s) relu(s) en ${chunks.length} lot(s), avec leur contenu entier quand il tient dans un appel${g.skipped.length > 0 ? ` ; ${g.skipped.length} ignoré(s) : ${skipped}` : ''}.`,
+      `- Recherche : d’abord chaque lot par ${WIDE.label} (${DEEP.label} s’il échoue), pour qu’aucun fichier ne reste sans lecteur ; puis, tant que le temps le permet, ${DEEP.label} sur chaque lot, une passe transversale sur le diff entier${scope ? ' (déjà faite par la relecture précédente)' : ''} et ${SECOND.label} — ${searched} recherche(s) faite(s) sur ${coverage.length + depth.length}.`,
       `- Vérification de chaque candidate contre le code par ${DEEP.label} (${WIDE.label} en secours).`,
       `- ${tally.ok} appel(s) réussi(s) sur ${tally.calls}${failures ? ` (échecs : ${failures})` : ''} · ${tally.prompt} jetons lus, ${tally.completion} écrits dont ${tally.reasoning} de raisonnement · ${seconds(clock() - t0)}.`,
       `- Modèles qui ont répondu : ${answered || 'aucun'}.`,

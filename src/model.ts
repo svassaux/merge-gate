@@ -27,6 +27,25 @@ export const ASKED_MARK = '<!-- merge-gate:lovable-asked';
 export const APP_FAILED_MARK = '<!-- lovable-reviewer:failed';
 /** The failure note of an asked review: never APP_FAILED_MARK, which the gate reads as the stand-in's failure. */
 export const ASKED_FAILED_MARK = '<!-- lovable-reviewer:asked-failed';
+/** The heading of the list of files no model read, which `unreadPaths` finds a review's unread files by. */
+export const UNREAD_HEADING = '#### Non relus';
+
+/**
+ * The files a review of ours left unread, read back from its body: the list under UNREAD_HEADING, up to the
+ * first line that is not one of its items (a list cut for GitHub's size limit ends on such a line).
+ */
+export function unreadPaths(body: string): string[] {
+  const lines = body.split('\n');
+  const at = lines.findIndex((l) => l.startsWith(UNREAD_HEADING));
+  const paths: string[] = [];
+  for (const line of at < 0 ? [] : lines.slice(at + 1)) {
+    const item = /^- `(.+)`$/.exec(line);
+    if (!item) break;
+    paths.push(item[1] as string);
+  }
+  return paths;
+}
+
 /** One repository variable per pull request waiting on Copilot; the scheduled sweep runs only while one exists. */
 export const AWAIT_PREFIX = 'MERGE_GATE_AWAIT_';
 
