@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import type { Config, Quota, Snapshot } from '../src/model.ts';
-import { ciVerdict, decide, reviewState, wantsLovable } from '../src/verdict.ts';
+import type { Config, Quota, Snapshot, Unreviewed } from '../src/model.ts';
+import { ciVerdict, decide, REASONS, reviewState, wantsLovable } from '../src/verdict.ts';
 import { ago, cfg, check, GREEN, HEAD, held, NOW, OLD, reviewed, snap } from './helpers.ts';
 
 const QUOTA_OK: Quota = { exhausted: false, overage: false, remaining: 1600, overageRemaining: null, resetAt: '2026-11-01T00:00:00.000Z' };
@@ -116,12 +116,20 @@ describe('Copilot review', () => {
     assert.equal(reviewState(snap(), cfg, NOW).kind, 'due');
   });
 
-  it('is not due after a clean review, even once the head moved — a CI fix costs no review', () => {
-    assert.equal(reviewState(snap({ copilotReviews: [reviewed(OLD, 0)] }), cfg, NOW).kind, 'done');
+  it('is done on the head Copilot reviewed', () => {
+    assert.deepEqual(reviewState(snap({ copilotReviews: [reviewed(OLD, 1), reviewed(HEAD, 0)] }), cfg, NOW), { kind: 'done', by: 'copilot' });
   });
 
-  it('is not due after a review that opened threads, even once a push answered them — one review per pull request', () => {
-    assert.equal(reviewState(snap({ copilotReviews: [reviewed(OLD, 2)] }), cfg, NOW).kind, 'done');
+  it('is due again once the head moved — every pushed version gets its review', () => {
+    assert.equal(reviewState(snap({ copilotReviews: [reviewed(OLD, 0)] }), cfg, NOW).kind, 'due');
+  });
+
+  it('is due on the push that answered the threads of the last review', () => {
+    assert.equal(reviewState(snap({ copilotReviews: [reviewed(OLD, 2)] }), cfg, NOW).kind, 'due');
+  });
+
+  it('waits while Copilot reviews a later push', () => {
+    assert.equal(reviewState(snap({ copilotQueued: true, copilotRequestedAt: ago(5), copilotReviews: [reviewed(OLD, 1)] }), cfg, NOW).kind, 'waiting');
   });
 
   it('waits while Copilot is queued', () => {
@@ -140,23 +148,28 @@ describe('Copilot review', () => {
     assert.equal(reviewState(held({ copilotQueued: true, labeledAt: ago(25) }), cfg, NOW).kind, 'unreviewed');
   });
 
-  it('stops waiting on a review that was not due once the 20 minutes are up', () => {
-    const s = snap({ copilotQueued: true, copilotRequestedAt: ago(21), copilotReviews: [reviewed(OLD, 0)] });
-    assert.equal(reviewState(s, cfg, NOW).kind, 'done');
+  it('gives up on a later push queued for 20 minutes without failing it — the earlier review stands', () => {
+    const s = snap({ copilotQueued: true, copilotRequestedAt: ago(20), copilotReviews: [reviewed(OLD, 2)] });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'copilot', missed: 'timeout' });
   });
 
-  it('stops waiting once the 20 minutes are up after a review that opened threads — no second review is owed', () => {
-    const s = snap({ copilotQueued: true, copilotRequestedAt: ago(21), copilotReviews: [reviewed(OLD, 2)] });
-    assert.equal(reviewState(s, cfg, NOW).kind, 'done');
+  it('holds nothing for a request queued on a head already reviewed — a duplicate', () => {
+    const s = snap({ copilotQueued: true, copilotRequestedAt: ago(1), copilotReviews: [reviewed(HEAD, 2)] });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'copilot' });
+  });
+
+  it('takes the recorded verdict for a later push as done, without asking again', () => {
+    const s = snap({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null, later: false } });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'copilot', missed: 'ignored' });
   });
 
   it('takes the recorded verdict for this head instead of asking again', () => {
-    const s = snap({ note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null } });
+    const s = snap({ note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null, later: false } });
     assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'ignored', lovable: null });
   });
 
   it('asks again on a new head after a recorded verdict', () => {
-    assert.equal(reviewState(snap({ note: { id: 'IC_1', head: OLD, reason: 'quota', lovable: null } }), cfg, NOW).kind, 'due');
+    assert.equal(reviewState(snap({ note: { id: 'IC_1', head: OLD, reason: 'quota', lovable: null, later: false } }), cfg, NOW).kind, 'due');
   });
 
   describe('with first-review: ruleset', () => {
@@ -168,8 +181,8 @@ describe('Copilot review', () => {
     it('asks itself once the ruleset let 5 minutes pass', () => {
       assert.equal(reviewState(held({ labeledAt: ago(5) }), ruleset, NOW).kind, 'due');
     });
-    it('never asks for a second review — the one the ruleset gave is the only one', () => {
-      assert.equal(reviewState(held({ labeledAt: ago(1), copilotReviews: [reviewed(OLD, 1)] }), ruleset, NOW).kind, 'done');
+    it('asks itself on a later push, with no grace — the ruleset asks only the first review', () => {
+      assert.equal(reviewState(held({ labeledAt: ago(1), copilotReviews: [reviewed(OLD, 1)] }), ruleset, NOW).kind, 'due');
     });
   });
 });
@@ -250,10 +263,44 @@ describe('decision', () => {
     assert.equal(plan.awaiting, false);
   });
 
-  it('opens once the threads are resolved after a push, without asking Copilot again', () => {
+  it('asks Copilot for the push that resolved the threads, and holds until it reviewed', () => {
     const plan = run(held({ copilotReviews: [reviewed(OLD, 2)] }));
+    assert.equal(plan.request, true);
+    assert.equal(plan.kind, 'hold');
+  });
+
+  it('opens a later push the credits cannot cover with its status in success, and notes the version left unread', () => {
+    const plan = run(held({ copilotReviews: [reviewed(OLD, 0)] }), QUOTA_OUT);
     assert.equal(plan.request, false);
     assert.equal(plan.kind, 'open');
+    assert.equal(plan.status?.state, 'success');
+    assert.match(plan.status?.description ?? '', /relue sur une version précédente \(crédits Copilot épuisés\)/);
+    assert.deepEqual(plan.note, { reason: 'quota', lovable: null, later: true });
+  });
+
+  it('says in full, within a status description, that an earlier version was reviewed and why this one was not', () => {
+    for (const reason of Object.keys(REASONS) as Unreviewed[]) {
+      // A later timeout holds while the request it timed out on is still queued.
+      const queue = reason === 'timeout' ? { copilotQueued: true, copilotRequestedAt: ago(40) } : {};
+      const plan = run(held({ ...queue, copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason, lovable: null, later: true } }));
+      assert.equal(plan.status?.description, `Prête — CI verte, aucun fil ouvert · relue sur une version précédente (${REASONS[reason]})`, reason);
+      assert.equal(plan.note, null, reason);
+    }
+  });
+
+  it('rewrites the note of a head first left unreviewed once an earlier version’s review shows up', () => {
+    const plan = run(held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'timeout', lovable: null, later: false } }));
+    assert.equal(plan.status?.state, 'success');
+    assert.deepEqual(plan.note, { reason: 'timeout', lovable: null, later: true });
+  });
+
+  it('asks for a later head once the request its timeout note waited on has left the queue', () => {
+    const note = { id: 'IC_1', head: HEAD, reason: 'timeout' as const, lovable: null, later: true };
+    const stuck = run(held({ copilotQueued: true, copilotRequestedAt: ago(40), copilotReviews: [reviewed(OLD, 0)], note }));
+    assert.equal(stuck.request, false);
+    assert.equal(stuck.status?.state, 'success');
+    const freed = run(held({ copilotReviews: [reviewed(OLD, 0)], note }));
+    assert.equal(freed.request, true);
   });
 
   it('asks when the quota cannot be read', () => {
@@ -288,7 +335,7 @@ describe('decision', () => {
   });
 
   it('does not record the same verdict twice on one head', () => {
-    const plan = run(held({ note: { id: 'IC_1', head: HEAD, reason: 'quota', lovable: null } }), QUOTA_OUT);
+    const plan = run(held({ note: { id: 'IC_1', head: HEAD, reason: 'quota', lovable: null, later: false } }), QUOTA_OUT);
     assert.equal(plan.kind, 'open');
     assert.equal(plan.note, null);
   });
@@ -333,14 +380,14 @@ describe('the Lovable relay in Copilot’s place', () => {
       assert.equal(wantsLovable(s, ciVerdict(s.checks, cfg), plan), false);
     }
     // A head Copilot already failed to review, with the author still to act: the relay's turn comes after.
-    const noted = held({ unresolvedThreads: 1, note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null } });
+    const noted = held({ unresolvedThreads: 1, note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null, later: false } });
     const plan = run(noted, QUOTA_OVERAGE, cfg, true);
     assert.match(plan.status?.description ?? '', /relecture Lovable à venir \(demande ignorée/);
     assert.equal(wantsLovable(noted, ciVerdict(noted.checks, cfg), plan), false);
   });
 
   it('opens unreviewed when the relay failed on this head, naming both reasons', () => {
-    const s = held({ note: { id: 'IC_1', head: HEAD, reason: 'overage', lovable: 'credits' } });
+    const s = held({ note: { id: 'IC_1', head: HEAD, reason: 'overage', lovable: 'credits', later: false } });
     const plan = run(s, QUOTA_OVERAGE, cfg, true);
     assert.equal(plan.kind, 'open');
     assert.equal(plan.note, null, 'the note already says so');
@@ -348,9 +395,16 @@ describe('the Lovable relay in Copilot’s place', () => {
     assert.match(plan.status?.description ?? '', /^NON relue par Copilot : .* · ni par Lovable : crédits Lovable épuisés$/);
   });
 
-  it('counts the relay’s review as the pull request’s one review', () => {
-    const s = held({ lovableReview: { commit: OLD, submittedAt: ago(30) } });
+  it('counts the relay’s review as the review of the head it read', () => {
+    const s = held({ lovableReview: { commit: HEAD, submittedAt: ago(30) } });
     assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'lovable' });
     assert.equal(run(s, QUOTA_OVERAGE, cfg, true).status?.description, 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert');
+  });
+
+  it('never hands a later push to the relay — the first version’s review stands, this one noted', () => {
+    const plan = run(held({ lovableReview: { commit: OLD, submittedAt: ago(30) } }), QUOTA_OVERAGE, cfg, true);
+    assert.equal(plan.kind, 'open');
+    assert.deepEqual(plan.review, { kind: 'done', by: 'lovable', missed: 'overage' });
+    assert.deepEqual(plan.note, { reason: 'overage', lovable: null, later: true });
   });
 });

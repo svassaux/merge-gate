@@ -314,7 +314,7 @@ ${pr.description.trim() || "(none)"}`,
 ${pr.guidance}` : ""
   ].filter(Boolean).join("\n\n");
 }
-var FINDER_SYSTEM = `You are a senior software engineer doing the one review this pull request gets before it is merged, in place of GitHub Copilot code review. Your findings become review threads the author must answer, so each must be worth a thread. Think hard: trace the code, follow each changed value to where it is used, and check the claims against the code.
+var FINDER_SYSTEM = `You are a senior software engineer doing the review of this pull request before it is merged, in place of GitHub Copilot code review. Your findings become review threads the author must answer, so each must be worth a thread. Think hard: trace the code, follow each changed value to where it is used, and check the claims against the code.
 
 ${CHECKLIST}
 
@@ -855,15 +855,24 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     return { kind: "moved" };
   }
   const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, "Copilot"];
+  let seen = false;
+  let ofHead = false;
+  let last = "";
   for (let page = 1; !input2.askedBy; page++) {
     const batch = await gh.rest("GET", gh.repoPath(`/pulls/${input2.number}/reviews?per_page=100&page=${page}`));
     if (batch.status !== 200) break;
     const list2 = batch.data ?? [];
-    if (list2.some((r) => copilotNames.includes(r.user?.login ?? "") && r.state !== "DISMISSED" && r.state !== "PENDING")) {
-      log("Lovable : Copilot a relu cette PR pendant la relecture, rien n\u2019est post\xE9");
-      return { kind: "copilot" };
+    for (const r of list2) {
+      if (!copilotNames.includes(r.user?.login ?? "") || r.state === "DISMISSED" || r.state === "PENDING") continue;
+      seen = true;
+      last = r.commit_id ?? "";
+      if (last === input2.head) ofHead = true;
     }
     if (list2.length < 100) break;
+  }
+  if (seen) {
+    log(`Lovable : Copilot a relu ${ofHead ? "cette version" : "une version ant\xE9rieure"} de la PR pendant la relecture, rien n\u2019est post\xE9`);
+    return { kind: "copilot", commit: ofHead ? input2.head : last };
   }
   const posted = await post(gh, input2.number, input2.head, threads, body);
   const facts = `${posted} fil(s), ${finals.length}/${candidates.length} candidate(s) retenue(s)${unread.length > 0 ? `, ${unread.length} fichier(s) non relu(s)` : ""}, ${tally.ok}/${tally.calls} appels, ${tally.prompt} \u2192 ${tally.completion} jetons, ${seconds(clock() - t0)}`;
@@ -907,7 +916,7 @@ var QUEUE_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       reviewRequests(first:30){nodes{requestedReviewer{__typename ... on Bot{login}}}}
-      reviews(author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){totalCount}
+      reviews(last:1,author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){totalCount nodes{commit{oid}}}
     }
   }
 }`;
@@ -946,12 +955,12 @@ function toCheck(c, superseded) {
   const state = c.conclusion === "SUCCESS" || c.conclusion === "NEUTRAL" || c.conclusion === "SKIPPED" ? "success" : c.conclusion === "STALE" ? "ignored" : c.conclusion === "CANCELLED" ? "cancelled" : "failure";
   return { ...of, name: c.name, state, at };
 }
-var NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?/;
+var NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?(?: later=(1))?/;
 var APP_FAILED_FIELDS = /^<!-- lovable-reviewer:failed head=([0-9a-f]{40}) failure=(credits|token|unavailable) -->/;
 function toNote(comment) {
   if (!comment.body.startsWith(NOTE_MARK)) return null;
   const m = NOTE_FIELDS.exec(comment.body);
-  return m?.[1] && m[2] ? { id: comment.id, head: m[1], reason: m[2], lovable: m[3] ?? null } : null;
+  return m?.[1] && m[2] ? { id: comment.id, head: m[1], reason: m[2], lovable: m[3] ?? null, later: m[4] === "1" } : null;
 }
 var isCopilot = (r) => r?.__typename === "Bot" && r.login === COPILOT_LOGIN;
 function parseSnapshot(pr, viewer = "", app = "") {
@@ -962,7 +971,7 @@ function parseSnapshot(pr, viewer = "", app = "") {
   const superseded = supersededRuns(contexts);
   const gate = contexts.find((c) => c.__typename === "StatusContext" && c.context === CONTEXT);
   const comments = present(pr.comments.nodes);
-  const notes = comments.map(toNote).filter((n) => n !== null);
+  const notes = comments.filter((c) => !!viewer && c.author?.login === viewer).map(toNote).filter((n) => n !== null);
   let appFailure = null;
   if (app) {
     for (const c of comments) {
@@ -1018,7 +1027,8 @@ async function readQueue(gh, number) {
   const pr = data.repository.pullRequest;
   return {
     queued: present(pr.reviewRequests.nodes).some((r) => isCopilot(r.requestedReviewer)),
-    reviews: pr.reviews.totalCount
+    reviews: pr.reviews.totalCount,
+    lastCommit: present(pr.reviews.nodes ?? []).at(-1)?.commit?.oid ?? null
   };
 }
 function parseQuota(raw) {
@@ -1100,23 +1110,26 @@ function relaying(s, now) {
   if (st?.state !== "pending" || !st.at || minutesSince(st.at, now) >= LOVABLE_RUN_MIN) return null;
   return Object.keys(REASONS).find((reason) => st.description.includes(relayingText(reason))) ?? null;
 }
+function reviewedBefore(s) {
+  return s.copilotReviews.length > 0 || s.lovableReview !== null;
+}
+function withoutReview(s, reason, lovable) {
+  if (!reviewedBefore(s)) return { kind: "unreviewed", reason, lovable };
+  return { kind: "done", by: s.copilotReviews.length > 0 ? "copilot" : "lovable", missed: reason };
+}
 function reviewState(s, cfg, now) {
-  const last = s.copilotReviews.at(-1);
-  const due = !last && !s.lovableReview;
-  const done = { kind: "done", by: last ? "copilot" : "lovable" };
-  const inFlight = due ? relaying(s, now) : null;
+  const byCopilot = s.copilotReviews.some((r) => r.commit === s.head);
+  if (byCopilot || s.lovableReview?.commit === s.head) return { kind: "done", by: byCopilot ? "copilot" : "lovable" };
+  const inFlight = relaying(s, now);
   if (inFlight) return { kind: "relaying", reason: inFlight };
   const noted = s.note?.head === s.head ? s.note : null;
   if (s.copilotQueued) {
     const since = s.copilotRequestedAt ?? s.labeledAt;
-    if (since && minutesSince(since, now) >= COPILOT_TIMEOUT_MIN) {
-      return due ? { kind: "unreviewed", reason: "timeout", lovable: noted?.lovable ?? null } : done;
-    }
+    if (since && minutesSince(since, now) >= COPILOT_TIMEOUT_MIN) return withoutReview(s, "timeout", noted?.lovable ?? null);
     return { kind: "waiting" };
   }
-  if (!due) return done;
-  if (noted) return { kind: "unreviewed", reason: noted.reason, lovable: noted.lovable };
-  if (cfg.firstReview === "ruleset") {
+  if (noted && !(noted.later && noted.reason === "timeout")) return withoutReview(s, noted.reason, noted.lovable);
+  if (cfg.firstReview === "ruleset" && !reviewedBefore(s)) {
     if (!s.labeledAt || minutesSince(s.labeledAt, now) < RULESET_GRACE_MIN) return { kind: "grace" };
   }
   return { kind: "due" };
@@ -1143,15 +1156,16 @@ function decide(s, ci, review, quota, lovable = false, relayFree = true) {
   let r = review;
   let request = false;
   if (wantsRequest(s, ci, r)) {
-    if (quota?.exhausted) r = { kind: "unreviewed", reason: "quota", lovable: null };
-    else if (lovable && quota?.overage) r = { kind: "unreviewed", reason: "overage", lovable: null };
+    if (quota?.exhausted) r = withoutReview(s, "quota", null);
+    else if (lovable && quota?.overage) r = withoutReview(s, "overage", null);
     else {
       request = true;
       r = { kind: "waiting" };
     }
   }
   if (lovable && r.kind === "unreviewed" && r.lovable === null) r = { kind: "lovable", reason: r.reason };
-  const note = r.kind === "unreviewed" && (s.note?.head !== s.head || s.note.reason !== r.reason || s.note.lovable !== r.lovable) ? { reason: r.reason, lovable: r.lovable } : null;
+  const missed = r.kind === "unreviewed" ? { reason: r.reason, lovable: r.lovable, later: false } : r.kind === "done" && r.missed ? { reason: r.missed, lovable: null, later: true } : null;
+  const note = missed && (s.note?.head !== s.head || s.note.reason !== missed.reason || s.note.lovable !== missed.lovable || s.note.later !== missed.later) ? missed : null;
   if (ci.state === "green" && s.unresolvedThreads === 0 && (r.kind === "done" || r.kind === "unreviewed")) {
     return {
       kind: "open",
@@ -1166,6 +1180,9 @@ function decide(s, ci, review, quota, lovable = false, relayFree = true) {
       status: r.kind === "unreviewed" ? {
         state: "failure",
         description: clip(`NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` \xB7 ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ""}`)
+      } : r.missed ? {
+        state: "success",
+        description: clip(`Pr\xEAte \u2014 CI verte, aucun fil ouvert \xB7 relue sur une version pr\xE9c\xE9dente (${REASONS[r.missed]})`)
       } : r.by === "lovable" ? { state: "success", description: "Pr\xEAte \u2014 CI verte, relue par Lovable \xE0 la place de Copilot, aucun fil ouvert" } : { state: "success", description: "Pr\xEAte \u2014 CI verte, relue par Copilot, aucun fil ouvert" }
     };
   }
@@ -1209,6 +1226,8 @@ var TO_READY = `mutation($id:ID!){markPullRequestReadyForReview(input:{pullReque
 var ADD_COMMENT = `mutation($id:ID!,$body:String!){addComment(input:{subjectId:$id,body:$body}){clientMutationId}}`;
 var EDIT_COMMENT = `mutation($id:ID!,$body:String!){updateIssueComment(input:{id:$id,body:$body}){clientMutationId}}`;
 async function requestCopilot(gh, s, effort, waitS) {
+  const before = await readQueue(gh, s.number);
+  if (before.queued) return "queued";
   let res;
   try {
     res = await gh.rest("POST", gh.repoPath(`/pulls/${s.number}/copilot-code-review`), { review_effort: effort });
@@ -1225,13 +1244,23 @@ async function requestCopilot(gh, s, effort, waitS) {
   const deadline = Date.now() + waitS * 1e3;
   for (; ; ) {
     const q = await readQueue(gh, s.number);
-    if (q.queued || q.reviews > s.copilotReviews.length) return null;
+    if (q.queued || q.reviews > before.reviews && q.lastCommit === s.head) return null;
     if (Date.now() >= deadline) return { reason: "ignored", detail: res.status === 409 ? "en attente hors file" : "ignor\xE9e" };
     await sleep(4e3);
   }
 }
-function noteBody(head, reason, quota, lovable = null) {
+function noteBody(head, reason, quota, lovable = null, later = false) {
   const reset = (reason === "quota" || reason === "overage") && quota?.resetAt ? ` (remise \xE0 z\xE9ro le ${quota.resetAt.slice(0, 10)})` : "";
+  if (later) {
+    return [
+      `${NOTE_MARK} head=${head} reason=${reason} later=1 -->`,
+      `**Pas de revue Copilot sur \`${head.slice(0, 7)}\`** : ${REASONS[reason]}${reset}.`,
+      "",
+      "Une version pr\xE9c\xE9dente de cette PR a \xE9t\xE9 relue : celle-ci ne bloque pas la PR, merge-gate passe en succ\xE8s d\xE8s que la CI est verte et qu\u2019aucun fil n\u2019est ouvert. Le relais Lovable ne relit que la premi\xE8re version d\u2019une PR.",
+      "",
+      "Un nouveau commit relance la demande de revue, sauf quand une demande Copilot reste en file sans r\xE9ponse."
+    ].join("\n");
+  }
   return [
     `${NOTE_MARK} head=${head} reason=${reason}${lovable ? ` lovable=${lovable}` : ""} -->`,
     `**Pas de revue Copilot sur \`${head.slice(0, 7)}\`** : ${REASONS[reason]}${reset}.`,
@@ -1261,7 +1290,7 @@ async function apply(gh, s, plan, quota, runUrl, restamp = false) {
     if (plan.draft === "to-ready") await gh.graphql(TO_READY, { id: s.id });
     if (plan.label === "remove") await gh.rest("DELETE", gh.repoPath(`/issues/${s.number}/labels/${LABEL}`));
     if (plan.note) {
-      const body = noteBody(s.head, plan.note.reason, quota, plan.note.lovable);
+      const body = noteBody(s.head, plan.note.reason, quota, plan.note.lovable, plan.note.later);
       if (s.note) await gh.graphql(EDIT_COMMENT, { id: s.note.id, body });
       else await gh.graphql(ADD_COMMENT, { id: s.id, body });
     }
@@ -1288,18 +1317,24 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
   const relayFree = !opts.relayTurn?.taken;
   let ci = ciVerdict(s.checks, cfg);
   const review = reviewState(s, cfg, now);
-  const quota = wantsRequest(s, ci, review) ? await readQuota(gh) : null;
+  let quota = wantsRequest(s, ci, review) ? await readQuota(gh) : null;
   let plan = decide(s, ci, review, quota, lovable, relayFree);
   let requested = "";
-  if (plan.request) {
-    const failure = await requestCopilot(gh, s, cfg.copilotEffort, opts.registerWaitS ?? REGISTER_WAIT_S);
+  const ask = async (snapshot, p) => {
+    if (!p.request) return p;
+    const failure = await requestCopilot(gh, snapshot, cfg.copilotEffort, opts.registerWaitS ?? REGISTER_WAIT_S);
+    if (failure === "queued") {
+      requested = " \xB7 Copilot d\xE9j\xE0 en file, rien de demand\xE9";
+      return p;
+    }
     requested = failure === null ? ` \xB7 Copilot demand\xE9 (${cfg.copilotEffort})` : ` \xB7 demande ${failure.detail}`;
-    if (failure !== null) plan = decide(s, ci, { kind: "unreviewed", reason: failure.reason, lovable: null }, quota, lovable, relayFree);
-  }
+    return failure === null ? p : decide(snapshot, ci, withoutReview(snapshot, failure.reason, null), quota, lovable, relayFree);
+  };
+  plan = await ask(s, plan);
   let reviewed = "";
   const afterFailure = (snapshot, reason, failure) => {
     const current = reviewState(snapshot, cfg, now);
-    return decide(snapshot, ci, current.kind === "done" ? current : { kind: "unreviewed", reason, lovable: failure }, quota, lovable);
+    return decide(snapshot, ci, current.kind === "done" ? current : withoutReview(snapshot, reason, failure), quota, lovable);
   };
   if (cfg.reviewerApp !== "" && wantsLovable(s, ci, plan)) {
     if (s.appFailure !== null) {
@@ -1336,8 +1371,14 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
     if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} \u2014${reviewed} \xB7 la t\xEAte a boug\xE9 depuis : son run d\xE9cidera`;
     ci = ciVerdict(fresh.checks, cfg);
     if (outcome.kind === "copilot") {
-      s = fresh.copilotReviews.length > 0 ? fresh : { ...fresh, copilotReviews: [{ commit: s.head, submittedAt: now.toISOString(), comments: 0 }] };
-      plan = decide(s, ci, reviewState(s, cfg, now), quota, lovable);
+      const head = s.head;
+      const seen = { commit: outcome.commit, submittedAt: now.toISOString(), comments: 0 };
+      if (fresh.copilotReviews.some((r) => r.commit === head)) s = fresh;
+      else if (outcome.commit === head) s = { ...fresh, copilotReviews: [...fresh.copilotReviews, seen] };
+      else s = { ...fresh, gateStatus: null, copilotReviews: fresh.copilotReviews.length > 0 ? fresh.copilotReviews : [seen] };
+      const current = reviewState(s, cfg, now);
+      if (wantsRequest(s, ci, current)) quota = await readQuota(gh);
+      plan = await ask(s, decide(s, ci, current, quota, lovable));
     } else if (outcome.kind === "reviewed") {
       s = {
         ...fresh,

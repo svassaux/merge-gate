@@ -97,7 +97,7 @@ function header(pr: PullRequestText): string {
     .join('\n\n');
 }
 
-export const FINDER_SYSTEM = `You are a senior software engineer doing the one review this pull request gets before it is merged, in place of GitHub Copilot code review. Your findings become review threads the author must answer, so each must be worth a thread. Think hard: trace the code, follow each changed value to where it is used, and check the claims against the code.
+export const FINDER_SYSTEM = `You are a senior software engineer doing the review of this pull request before it is merged, in place of GitHub Copilot code review. Your findings become review threads the author must answer, so each must be worth a thread. Think hard: trace the code, follow each changed value to where it is used, and check the claims against the code.
 
 ${CHECKLIST}
 

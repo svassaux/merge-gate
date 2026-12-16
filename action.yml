@@ -5,7 +5,7 @@ inputs:
     description: A token of the repository owner (the GATE_TOKEN secret). GITHUB_TOKEN cannot draw a pull request back to draft.
     required: true
   first-review:
-    description: "`gate`: the gate asks Copilot for the pull request's one review. `ruleset`: a repository ruleset asks for it; the gate asks itself when no review came after 5 minutes."
+    description: "`gate`: the gate asks Copilot to review every pushed version. `ruleset`: a repository ruleset asks for the first review; the gate asks itself when none came after 5 minutes, and for every later version."
     default: gate
   copilot-effort:
     description: "Copilot's review effort, named on every request the gate makes: `lite` (GitHub's average, $0.25 a review), `balanced` ($1.50), `max` ($10) or `adaptive`. A request that names none pays the account's default, Balanced since 2026-09-28."
@@ -21,7 +21,7 @@ inputs:
     required: false
     default: 'lovable-reviewer'
   lovable-relay-url:
-    description: The Lovable relay's address (the LOVABLE_RELAY_URL secret). With the token, the relay reviews whatever head Copilot cannot, and Copilot's paid overage is left alone. Never on a repository whose code must not leave it.
+    description: The Lovable relay's address (the LOVABLE_RELAY_URL secret). With the token, the relay gives a pull request the first review Copilot cannot, and Copilot's paid overage is left alone. Never on a repository whose code must not leave it.
     default: ''
   lovable-relay-token:
     description: The relay's token for this caller (the LOVABLE_RELAY_TOKEN secret).
