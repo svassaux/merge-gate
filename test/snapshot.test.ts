@@ -87,11 +87,16 @@ describe('the gate’s own marks', () => {
 
   it('reads its note, and only a note it wrote', () => {
     const raw = structuredClone(base);
+    const gate = { __typename: 'User', login: 'svassaux' };
     raw.comments.nodes.push(
-      { id: 'IC_b', body: `<!-- merge-gate:unreviewed head=${head} reason=timeout -->\n**Pas de revue**` },
-      { id: 'IC_a', body: `Quoting <!-- merge-gate:unreviewed head=${head} reason=quota --> is not a note` },
+      { id: 'IC_b', author: gate, body: `<!-- merge-gate:unreviewed head=${head} reason=timeout -->\n**Pas de revue**` },
+      { id: 'IC_a', author: gate, body: `Quoting <!-- merge-gate:unreviewed head=${head} reason=quota --> is not a note` },
     );
-    assert.deepEqual(parseSnapshot(raw).note, { id: 'IC_b', head, reason: 'timeout', lovable: null });
+    assert.deepEqual(parseSnapshot(raw, 'svassaux').note, { id: 'IC_b', head, reason: 'timeout', lovable: null, later: false });
+    // Anyone may comment on a public pull request: the same note from someone else is no note.
+    const forged = structuredClone(base);
+    forged.comments.nodes.push({ id: 'IC_c', author: { __typename: 'User', login: 'someone' }, body: `<!-- merge-gate:unreviewed head=${head} reason=quota later=1 -->` });
+    assert.equal(parseSnapshot(forged, 'svassaux').note, null);
   });
 
   it('reads the Lovable review it posted, and only one it posted — never Copilot’s, nor a stranger’s', () => {

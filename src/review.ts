@@ -87,8 +87,12 @@ export type LovableOutcome =
   | { kind: 'failed'; failure: LovableFailure; threads: number; line: string }
   /** The head moved while the gate read it: nothing is posted, the run for the new head reviews it. */
   | { kind: 'moved' }
-  /** Copilot reviewed while the relay worked: its review stands, nothing is posted (the relay is the stand-in, never the second reader). */
-  | { kind: 'copilot' };
+  /**
+   * Copilot reviewed while the relay worked: nothing is posted (the relay is the stand-in, never the second
+   * reader). `commit`: the head the relay read when one of its reviews names it, else the version the last
+   * one names (empty when REST gives none).
+   */
+  | { kind: 'copilot'; commit: string };
 
 interface Finding {
   path: string;
@@ -580,18 +584,27 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     return { kind: 'moved' };
   }
   // Unasked, both callers relay only a pull request Copilot never reviewed, on any head: a Copilot review
-  // seen now arrived during the relay, whatever head it names. Every page: the newest review is on the last.
-  // A review a person asked for is theirs to have, Copilot's or not.
+  // seen now arrived during the relay. Whether one names this head tells the gate if the head is reviewed.
+  // Every page: the newest review is on the last. A review a person asked for is theirs to have.
   const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'];
+  let seen = false;
+  let ofHead = false;
+  let last = '';
   for (let page = 1; !input.askedBy; page++) {
-    const batch = await gh.rest<{ user?: { login?: string } | null; state?: string }[] | null>('GET', gh.repoPath(`/pulls/${input.number}/reviews?per_page=100&page=${page}`));
+    const batch = await gh.rest<{ user?: { login?: string } | null; state?: string; commit_id?: string }[] | null>('GET', gh.repoPath(`/pulls/${input.number}/reviews?per_page=100&page=${page}`));
     if (batch.status !== 200) break;
     const list = batch.data ?? [];
-    if (list.some((r) => copilotNames.includes(r.user?.login ?? '') && r.state !== 'DISMISSED' && r.state !== 'PENDING')) {
-      log('Lovable : Copilot a relu cette PR pendant la relecture, rien n’est posté');
-      return { kind: 'copilot' };
+    for (const r of list) {
+      if (!copilotNames.includes(r.user?.login ?? '') || r.state === 'DISMISSED' || r.state === 'PENDING') continue;
+      seen = true;
+      last = r.commit_id ?? '';
+      if (last === input.head) ofHead = true;
     }
     if (list.length < 100) break;
+  }
+  if (seen) {
+    log(`Lovable : Copilot a relu ${ofHead ? 'cette version' : 'une version antérieure'} de la PR pendant la relecture, rien n’est posté`);
+    return { kind: 'copilot', commit: ofHead ? input.head : last };
   }
   const posted = await post(gh, input.number, input.head, threads, body);
   const facts = `${posted} fil(s), ${finals.length}/${candidates.length} candidate(s) retenue(s)${unread.length > 0 ? `, ${unread.length} fichier(s) non relu(s)` : ''}, ${tally.ok}/${tally.calls} appels, ${tally.prompt} → ${tally.completion} jetons, ${seconds(clock() - t0)}`;

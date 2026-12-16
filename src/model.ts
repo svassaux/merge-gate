@@ -20,7 +20,7 @@ export const NOTE_MARK = '<!-- merge-gate:unreviewed';
 export const LOVABLE_MARK = '<!-- merge-gate:lovable-review';
 /**
  * The mark of a review a person asked the reviewer app for. Never LOVABLE_MARK: the gate reads that one as the
- * pull request's one review, and an asked review is an extra reading that replaces nothing.
+ * review of the head it read, in Copilot's place, and an asked review is an extra reading that replaces nothing.
  */
 export const ASKED_MARK = '<!-- merge-gate:lovable-asked';
 /** Marks the app's comment recording a relay failure on a head. */
@@ -77,6 +77,8 @@ export interface Note {
   reason: Unreviewed;
   /** Set once the relay failed on this head: the gate opens the pull request without asking it again. */
   lovable: LovableFailure | null;
+  /** A later push's note (`later=1`): earlier versions were reviewed, the status is a success. */
+  later: boolean;
 }
 
 export interface Snapshot {
@@ -92,7 +94,7 @@ export interface Snapshot {
   copilotRequestedAt: string | null;
   /** Oldest first. */
   copilotReviews: CopilotReview[];
-  /** The review the gate had the Lovable relay write, standing for Copilot's one review. */
+  /** The review the gate had the Lovable relay write, standing for Copilot's on the head it read: a pull request's first review. */
   lovableReview: { commit: string; submittedAt: string } | null;
   /** The app's last relay failure on this head. */
   appFailure: LovableFailure | null;

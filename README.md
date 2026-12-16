@@ -2,13 +2,14 @@
 
 A GitHub Action that keeps a finalized pull request **in draft** until three things hold on its head:
 the CI is green, Copilot has reviewed it, and no review thread is open. Then it marks the pull request
-ready, which unlocks the Merge button. When Copilot is out of credits, or does not answer, the gate
-has the Lovable relay review the pull request in its place, on Lovable credits, where the repository
-hands it the relay's secrets ([The Lovable review](#the-lovable-review)); without them, or when the
-relay fails too, it marks the pull request ready without the review, its `merge-gate` status in
-failure: it never waits on Copilot for ever, and where branch protection requires that status
-([Branch protection](#branch-protection)), a head nobody reviewed is not merged without an
-administrator's override.
+ready, which unlocks the Merge button. When Copilot is out of credits, or does not answer, on a pull
+request no version of which was reviewed yet, the gate has the Lovable relay review it in its place,
+on Lovable credits, where the repository hands it the relay's secrets ([The Lovable
+review](#the-lovable-review)); without them, or when the relay fails too, it marks the pull request
+ready without the review, its `merge-gate` status in failure: it never waits on Copilot for ever, and
+where branch protection requires that status ([Branch protection](#branch-protection)), a pull request
+nobody reviewed is not merged without an administrator's override. A later version Copilot cannot
+review opens with its status in success, a comment saying which version went unread.
 
 The same code serves every repository: the `svassaux` repositories call this public repository at
 `@v1`, and so does FoodMeUp/melba since FoodMeUp/melba#150. A private
@@ -22,9 +23,12 @@ repository cannot call a workflow of another owner's private repository, hence p
    - puts the `merge-gate` label on, meaning "finalized, kept by the gate";
    - draws the pull request back to draft until everything is green. On a repository without
      branch protection, the draft is what keeps the Merge button disabled.
-3. **Copilot reviews a pull request once.** The gate asks while the pull request has no Copilot review;
-   a request that yielded none (credits exhausted, request ignored) is tried again on the next head.
-   Every push after the review, those answering its threads included, costs none. The gate never asks:
+3. **Copilot reviews every pushed version once** (owner's rule, 2026-12-16). The gate asks for the
+   current head as soon as it may, the pushes answering threads included; a request that yielded none
+   (credits exhausted, request ignored) is tried again on the next head. A head replaced before its
+   request went out, while Copilot was queued for an earlier one, is skipped: the request goes to the
+   newest. A push to a pull request the gate holds costs a review, so the fixes of one round of threads
+   go out in one push. The gate never asks:
    - while Copilot is already queued (a second request would strand in the queue);
    - while a thread is open;
    - while the CI is red;
@@ -35,17 +39,21 @@ repository cannot call a workflow of another owner's private repository, hence p
    Balanced since 2026-09-28. From 1 to 19 November 2026, 69 of the 73 reviews on the gated
    repositories ran at Balanced, and the account's credits came to about 260 a review.
 
-   With `first-review: ruleset`, a repository ruleset asks for that review, at the effort the
-   repository's settings name. The gate gives it 5 minutes, then asks itself.
+   With `first-review: ruleset`, a repository ruleset asks for the first review, at the effort the
+   repository's settings name. The gate gives it 5 minutes, then asks itself; every later version's
+   review it asks itself, at once.
 
-   Where the relay's secrets are set, the relay's review stands for Copilot's, and a later head asks
-   for neither. A Copilot review still queued past its timeout may yet land beside the relay's.
+   Where the relay's secrets are set, the relay's review stands for Copilot's on the head it read. It
+   stands in for a pull request's first review only: a later head asks Copilot again, never the relay.
+   A Copilot review still queued past its timeout may yet land beside the relay's.
 
    GitHub may also ask before the gate does. When the account's automatic review is on (Copilot
-   settings → Code review), GitHub requests a review when a pull request leaves draft, at the
-   account's effort. The gate then finds Copilot queued, waits for that review and asks nothing. Only
-   that setting decides what this review costs. On #6, on 2026-11-19, the request came 2 s after the
-   hand-over and the review said "Review effort: Balanced".
+   settings → Code review), GitHub requests a review each time a pull request leaves draft, at the
+   account's effort. On the hand-over the gate then finds Copilot queued, waits for that review and
+   asks nothing. But the gate itself marks the pull request ready once its head is reviewed, and the
+   automatic request then reviews that head a second time: the gate does not wait on it, GitHub bills
+   it. Keep that setting off, so that every review is the gate's, at the effort it names. On #6, on
+   2026-11-19, the request came 2 s after the hand-over and the review said "Review effort: Balanced".
 4. **Opening.** When the CI is green, no thread is open and the review is in, the gate:
    - marks the pull request ready;
    - takes the label off;
@@ -67,11 +75,15 @@ repository cannot call a workflow of another owner's private repository, hence p
      gate on the pull request: nothing Copilot does wakes it, and the sweep no longer visits a pull
      request it opened.
 
-   In all three cases the pull request is marked ready without the review, and `merge-gate` is
+   In all three cases, on a pull request no version of which was reviewed, it is marked ready without the review, and `merge-gate` is
    published as failure, "NON relue par Copilot : …": a repository whose branch protection requires
    the status refuses the merge, one without shows it red. One comment on the pull request records
    which head went unreviewed and why.
-   - **Where the relay's secrets are set**, none of these opens the pull request: the relay reviews
+   - **A later push** Copilot cannot review keeps the review its earlier versions had: the pull
+     request opens with `merge-gate` in success, its description saying that this version went
+     unread and why, and the comment records it. Nothing is handed to the relay.
+   - **Where the relay's secrets are set**, none of these opens a pull request no version of which
+     was reviewed: the relay reviews
      it — in that run, or in a later one when the run had it review another pull request already —
      and the gate opens it on that review's verdict. The quota then counts as gone
      as soon as the included entitlement is: the relay's credits are already paid for, Copilot's
@@ -79,12 +91,13 @@ repository cannot call a workflow of another owner's private repository, hence p
      a review GitHub refuses), or stops halfway, does the pull request open unreviewed, and the comment
      and the failure status name both reasons.
 6. **One status, `merge-gate`**, on the head:
-   - `success`: the pull request may be merged: its one review is in (Copilot's or the relay's), the
-     CI is green and no thread is open;
+   - `success`: the pull request may be merged: its head is reviewed (by Copilot, or by the relay in
+     its place) — or an earlier version was and Copilot could not review this one, which the
+     description says —, the CI is green and no thread is open;
    - `pending`: the gate waits on the CI or on Copilot, or the relay is reviewing ("Lovable relit");
    - `failure`: the author must act, because the CI is red or a thread is open ("Gardée en
-     brouillon"); or nobody could review the head ("NON relue par Copilot", the pull request ready
-     all the same): merging it is then a decision, an administrator's where branch protection
+     brouillon"); or no version of the pull request could be reviewed ("NON relue par Copilot", the
+     pull request ready all the same; a later version left unread is a success, above): merging it is then a decision, an administrator's where branch protection
      requires the status; or the gate's own run failed ("La porte n’a pas pu agir"): a dispatch
      runs it again.
 7. **Taking the label off** hands the pull request back to its author.
@@ -95,7 +108,8 @@ The draft keeps the Merge button disabled only while the gate holds the pull req
 repository's plan allows branch protection, require the `merge-gate` status on the default branch,
 beside the CI's own checks, with no approval and administrators not enforced: the gate's success is
 then the merge permission, a reviewed pull request merges without anyone ticking "bypass", and a
-head nobody reviewed cannot be merged without an administrator's override, which enforcing
+pull request no version of which was reviewed cannot be merged without an administrator's override
+(a later version Copilot could not review merges: an earlier one was), which enforcing
 administrators would rule out. FoodMeUp/melba does so since 2026-11-29: `ci-status` and
 `merge-gate` required, conversations resolved, administrators not enforced. The private repositories
 of a free account (garmlink, filterwise, loudwear) cannot have branch protection: there the draft is
@@ -132,10 +146,11 @@ gate the moment the review lands; the sweep is the fallback when nobody watches.
 
 ## The Lovable review
 
-When Copilot cannot review a head and the CI is not red and no thread is open, the gate holds the pull
-request ("Lovable relit"), has the relay review it, posts the review, and decides again on what it
-left. Just before posting, it reads the reviews again: if Copilot reviewed meanwhile, nothing is posted
-and Copilot's review is the pull request's. The reviewer app never relays a pull request Copilot was
+When Copilot cannot give a pull request its first review and the CI is not red and no thread is open,
+the gate holds the pull request ("Lovable relit"), has the relay review it, posts the review, and
+decides again on what it left. Just before posting, it reads the reviews again: if Copilot reviewed
+meanwhile, nothing is posted; a review of the head stands, and one of an earlier head leaves this head
+to Copilot, asked at once. The reviewer app never relays a pull request Copilot was
 asked about until 20 minutes of silence, even when the included quota is spent. Each step spends as much as a relay call allows, many times over:
 
 - **Reading.** Every changed file a person wrote, with its whole content at the head when it fits;

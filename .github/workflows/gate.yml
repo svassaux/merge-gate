@@ -17,7 +17,7 @@ on:
         type: string
         default: ''
       first-review:
-        description: "`gate`: the gate asks Copilot for the pull request's one review. `ruleset`: a repository ruleset asks for it; the gate asks itself when no review came after 5 minutes."
+        description: "`gate`: the gate asks Copilot to review every pushed version. `ruleset`: a repository ruleset asks for the first review; the gate asks itself when none came after 5 minutes, and for every later version."
         type: string
         default: gate
       copilot-effort:
@@ -38,7 +38,7 @@ on:
       GATE_TOKEN:
         description: A token of the repository owner, whose Copilot credits pay for the reviews (README, Install).
         required: true
-      # Both or neither. Handed over, they let the Lovable relay review whatever head Copilot cannot.
+      # Both or neither. Handed over, they let the Lovable relay give a pull request the first review Copilot cannot.
       LOVABLE_RELAY_URL:
         description: The Lovable relay's address (README, The Lovable review). Never set on a repository that holds customers' data.
         required: false

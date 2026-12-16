@@ -49,7 +49,7 @@ const QUEUE_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       reviewRequests(first:30){nodes{requestedReviewer{__typename ... on Bot{login}}}}
-      reviews(author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){totalCount}
+      reviews(last:1,author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){totalCount nodes{commit{oid}}}
     }
   }
 }`;
@@ -176,13 +176,13 @@ function toCheck(c: Context, superseded: ReadonlySet<number>): Check {
   return { ...of, name: c.name, state, at };
 }
 
-const NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?/;
+const NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?(?: later=(1))?/;
 const APP_FAILED_FIELDS = /^<!-- lovable-reviewer:failed head=([0-9a-f]{40}) failure=(credits|token|unavailable) -->/;
 
 function toNote(comment: { id: string; body: string }): Note | null {
   if (!comment.body.startsWith(NOTE_MARK)) return null;
   const m = NOTE_FIELDS.exec(comment.body);
-  return m?.[1] && m[2] ? { id: comment.id, head: m[1], reason: m[2] as Unreviewed, lovable: (m[3] as LovableFailure | undefined) ?? null } : null;
+  return m?.[1] && m[2] ? { id: comment.id, head: m[1], reason: m[2] as Unreviewed, lovable: (m[3] as LovableFailure | undefined) ?? null, later: m[4] === '1' } : null;
 }
 
 const isCopilot = (r: Reviewer | undefined) => r?.__typename === 'Bot' && r.login === COPILOT_LOGIN;
@@ -192,6 +192,7 @@ const isCopilot = (r: Reviewer | undefined) => r?.__typename === 'Bot' && r.logi
  * The relay's review starts with LOVABLE_MARK, has commit and submittedAt, and is posted by `viewer`,
  * the gate token's owner, or by the Bot with non-empty `app` login (GraphQL omits [bot]).
  * App failures come only from that Bot's strict marker on the current head, last matching comment wins.
+ * A note counts only when `viewer` wrote it: anyone may comment on a public pull request.
  */
 export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapshot {
   const timeline = present(pr.timelineItems.nodes);
@@ -201,7 +202,7 @@ export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapsh
   const superseded = supersededRuns(contexts);
   const gate = contexts.find((c) => c.__typename === 'StatusContext' && c.context === CONTEXT);
   const comments = present(pr.comments.nodes);
-  const notes = comments.map(toNote).filter((n): n is Note => n !== null);
+  const notes = comments.filter((c) => !!viewer && c.author?.login === viewer).map(toNote).filter((n): n is Note => n !== null);
   let appFailure: LovableFailure | null = null;
   if (app) {
     for (const c of comments) {
@@ -260,15 +261,16 @@ export async function readSnapshot(gh: Api, number: number, app = ''): Promise<S
   return snapshot;
 }
 
-/** Whether Copilot is queued now, and how many reviews it has submitted. */
-export async function readQueue(gh: Api, number: number): Promise<{ queued: boolean; reviews: number }> {
+/** Copilot's queue on the pull request, the number of its reviews, and the head its last review names. */
+export async function readQueue(gh: Api, number: number): Promise<{ queued: boolean; reviews: number; lastCommit: string | null }> {
   const data = await gh.graphql<{
-    repository: { pullRequest: { reviewRequests: Page<{ requestedReviewer: Reviewer }>; reviews: { totalCount: number } } };
+    repository: { pullRequest: { reviewRequests: Page<{ requestedReviewer: Reviewer }>; reviews: Page<{ commit: { oid: string } | null }> & { totalCount: number } } };
   }>(QUEUE_QUERY, { owner: gh.owner, name: gh.repo, number });
   const pr = data.repository.pullRequest;
   return {
     queued: present(pr.reviewRequests.nodes).some((r) => isCopilot(r.requestedReviewer)),
     reviews: pr.reviews.totalCount,
+    lastCommit: present(pr.reviews.nodes ?? []).at(-1)?.commit?.oid ?? null,
   };
 }
 

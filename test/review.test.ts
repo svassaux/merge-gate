@@ -40,7 +40,7 @@ class FakeRepo implements Api {
   /** Statuses the review POST gets in turn; 200 once they run out. */
   reviewAnswers: number[] = [];
   /** Reviews already on the pull request, as GitHub lists them. */
-  existing: { user: { login: string }; state: string }[] = [];
+  existing: { user: { login: string }; state: string; commit_id?: string }[] = [];
   readonly posted: Posted[] = [];
 
   repoPath(path: string): string {
@@ -373,10 +373,10 @@ describe('the Lovable review', () => {
     const relay = new FakeRelay();
     relay.findings = [{ line: ADDED[0]!, severity: 'high', title: 'a real defect' }];
     relay.fail = () => {
-      gh.existing.push({ user: { login: 'copilot-pull-request-reviewer[bot]' }, state: 'COMMENTED' });
+      gh.existing.push({ user: { login: 'copilot-pull-request-reviewer[bot]' }, state: 'COMMENTED', commit_id: HEAD });
       return null;
     };
-    assert.deepEqual(await review(gh, relay), { kind: 'copilot' });
+    assert.deepEqual(await review(gh, relay), { kind: 'copilot', commit: HEAD });
     assert.ok(relay.calls.length > 0);
     assert.equal(gh.posted.length, 0);
   });
