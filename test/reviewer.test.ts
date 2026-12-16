@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { appJwt, normalizePem } from '../src/app-auth.ts';
-import { ASKED_MARK, COPILOT_LOGIN, LABEL, LOVABLE_MARK, type Quota } from '../src/model.ts';
+import { ASKED_MARK, COPILOT_LOGIN, LABEL, LOVABLE_MARK, UNREAD_HEADING, type Quota } from '../src/model.ts';
 import { ASK_LABEL, askedBy, handedOver, mentionsApp, RELAY_LABEL, shouldReview, type PrFacts, type Request, type Rules, type WebhookPayload } from '../src/reviewer.ts';
 
 const NOW = new Date('2026-12-01T12:00:00.000Z');
@@ -185,6 +185,53 @@ describe('a review a person asks for', () => {
     // Unasked, the app still stands in for Copilot on a pull request an asked review already read.
     assert.equal(run({ reviews: [by(ASKED_MARK, HEAD)], labels: [RELAY_LABEL] }, exhausted).review, true);
     assert.equal(run({ reviews: [by(LOVABLE_MARK, 'b'.repeat(40))], labels: [RELAY_LABEL] }, exhausted).review, false);
+  });
+
+  describe('asked again on a head whose review left files unread', () => {
+    const PATHS = ['app/(app)/dashboard/[id]/page.tsx', 'src/with space.ts', 'src/ünï.ts'];
+    /** A review of this head the way the app writes it: its mark, a summary, then the list of files nobody read. */
+    const withUnread = (mark: string, unread: string[], login = rules.appLogin) => ({
+      login,
+      commit: HEAD,
+      body: `${mark} head=${HEAD} -->\n### Relecture Lovable\n\nSix fils.\n\n${UNREAD_HEADING} (temps ou relais épuisé avant leur lecture)\n${unread.map((p) => `- \`${p}\``).join('\n')}\n\n#### Comment cette relecture a été faite\n- \`not-a-path\``,
+    });
+    const again = (n: number, only: string[]) => ({
+      review: true,
+      why: `asked again on the pull request by svassaux: ${n} file(s) were left unread`,
+      askedBy: 'svassaux',
+      only,
+    });
+
+    it('asks for those files only, whoever asks and whichever mark the review wore', () => {
+      for (const request of [mention, label]) {
+        for (const mark of [ASKED_MARK, LOVABLE_MARK]) {
+          assert.deepEqual(ask({ reviews: [withUnread(mark, PATHS)] }, request), again(3, PATHS));
+        }
+      }
+      // The trusted relay author's marked review stands for the app's, as it does everywhere else.
+      assert.deepEqual(ask({ reviews: [withUnread(LOVABLE_MARK, PATHS, 'svassaux')] }, mention), again(3, PATHS));
+    });
+
+    it('goes by the latest review of this head: a continuation that read them all closes it', () => {
+      const first = withUnread(LOVABLE_MARK, PATHS);
+      const second = withUnread(ASKED_MARK, PATHS.slice(1));
+      const last = { ...by(ASKED_MARK, HEAD) };
+      // GitHub lists the reviews oldest first.
+      assert.deepEqual(ask({ reviews: [first, second] }, mention), again(2, PATHS.slice(1)));
+      assert.deepEqual(ask({ reviews: [first, second, last] }, mention), done);
+      assert.deepEqual(ask({ reviews: [by(LOVABLE_MARK, HEAD), first] }, mention), again(3, PATHS));
+    });
+
+    it('ignores a list written by anyone else, on another head, or in a review the app did not mark', () => {
+      assert.deepEqual(ask({ reviews: [withUnread(ASKED_MARK, PATHS, 'someone')] }, mention), asked);
+      assert.deepEqual(ask({ reviews: [{ ...withUnread(ASKED_MARK, PATHS), commit: 'b'.repeat(40) }] }, mention), asked);
+      assert.deepEqual(ask({ reviews: [{ ...withUnread(ASKED_MARK, PATHS), body: `### Relecture Lovable interrompue\n\n${UNREAD_HEADING}\n- \`src/a.ts\`` }] }, mention), asked);
+    });
+
+    it('never reads the list of a review the app is not asked about: the standing rules see no files', () => {
+      // Unasked, a marked review of the pull request stands: its unread files change nothing.
+      assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)], labels: [RELAY_LABEL] }, exhausted), { review: false, reason: 'already reviewed by the app' });
+    });
   });
 });
 

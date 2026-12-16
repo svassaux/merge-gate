@@ -1,4 +1,4 @@
-import { ASKED_MARK, COPILOT_LOGIN, LABEL, LOVABLE_MARK, type Quota } from './model.ts';
+import { ASKED_MARK, COPILOT_LOGIN, LABEL, LOVABLE_MARK, unreadPaths, type Quota } from './model.ts';
 
 export const RELAY_LABEL = 'relay-review';
 
@@ -29,7 +29,7 @@ export interface Request {
   via: 'label' | 'mention';
 }
 
-export type Decision = { review: true; why: string; askedBy?: string } | { review: false; reason: string };
+export type Decision = { review: true; why: string; askedBy?: string; only?: string[] } | { review: false; reason: string };
 
 /**
  * The label a person adds to a pull request to ask the app for a review. Distinct from RELAY_LABEL, the
@@ -242,7 +242,9 @@ const byTheApp = (r: PrFacts['reviews'][number], rules: Rules) =>
  * Whether the app reviews the pull request now. Unasked, it stands in for Copilot only: once a pull request,
  * never over Copilot's review, never twice on a head the relay failed on, and only once the pull request is
  * finalized. Asked by a person, it reviews the head whatever Copilot did, draft included, unless the app
- * already reviewed that very head (asked or standing in); an asked review counts for none of the rules above.
+ * already reviewed that very head (asked or standing in) and read every file of it; an asked review counts for
+ * none of the rules above. A head whose latest review of the app left files unread is asked again to read
+ * those files only (`only`): the continuation of that review, never a second pass over what it read.
  */
 export function shouldReview(pr: PrFacts, now: Date, rules: Rules, quota: Quota | null, request?: Request): Decision {
   if (!request) return byRules(pr, now, rules, quota);
@@ -250,8 +252,12 @@ export function shouldReview(pr: PrFacts, now: Date, rules: Rules, quota: Quota 
     (r.login === rules.appLogin || rules.trustedRelayAuthors.includes(r.login)) &&
     (r.body.startsWith(LOVABLE_MARK) || r.body.startsWith(ASKED_MARK)) &&
     r.commit === pr.head;
-  if (pr.reviews.some(onHead)) return { review: false, reason: 'already reviewed by the app on this head' };
-  return { review: true, why: `asked on the pull request by ${request.by}`, askedBy: request.by };
+  // GitHub lists a pull request's reviews oldest first: the last one on this head says what is still unread.
+  const latest = pr.reviews.filter(onHead).at(-1);
+  if (!latest) return { review: true, why: `asked on the pull request by ${request.by}`, askedBy: request.by };
+  const unread = unreadPaths(latest.body);
+  if (unread.length === 0) return { review: false, reason: 'already reviewed by the app on this head' };
+  return { review: true, why: `asked again on the pull request by ${request.by}: ${unread.length} file(s) were left unread`, askedBy: request.by, only: unread };
 }
 
 function byRules(pr: PrFacts, now: Date, rules: Rules, quota: Quota | null): Decision {

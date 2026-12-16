@@ -218,7 +218,13 @@ async function consider(owner: string, repo: string, number: number, force = fal
     }
     const why = force ? 'asked by hand' : decision.why;
     log(`review: ${why}`);
-    const input = { number, head, why, ...(decision.askedBy !== undefined ? { askedBy: decision.askedBy } : {}) };
+    const input = {
+      number,
+      head,
+      why,
+      ...(decision.askedBy !== undefined ? { askedBy: decision.askedBy } : {}),
+      ...(decision.only !== undefined ? { only: decision.only } : {}),
+    };
     started = true;
     try {
       const outcome = await reviewWithLovable(gh, new LovableRelay(relayUrl, relayToken, `reviewer:${repo}`), input, { log });
