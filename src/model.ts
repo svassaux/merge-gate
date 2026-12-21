@@ -16,7 +16,10 @@ export const COPILOT_WORKFLOW = 'Copilot';
 
 /** Marks the comment that records a head going without a Copilot review. */
 export const NOTE_MARK = '<!-- merge-gate:unreviewed';
-/** Opens the body of the review the gate had the Lovable relay write: a pull request has at most one. */
+/**
+ * Opens the body of a review the gate had the Lovable relay write: one per version the relay read, plus the
+ * continuations of one that left files unread (same head); the gate counts the head's.
+ */
 export const LOVABLE_MARK = '<!-- merge-gate:lovable-review';
 /**
  * The mark of a review a person asked the reviewer app for. Never LOVABLE_MARK: the gate reads that one as the
@@ -131,7 +134,11 @@ export interface Note {
   reason: Unreviewed;
   /** Set once the relay failed on this head: the gate opens the pull request without asking it again. */
   lovable: LovableFailure | null;
-  /** A later push's note (`later=1`): earlier versions were reviewed, the status is a success. */
+  /**
+   * A later push's note (`later=1`): earlier versions were reviewed, and neither Copilot nor the relay (its
+   * failure in `lovable`; null where none is installed, and in a note written before the relay reviewed later
+   * versions, which hands the head to the relay now) could review this one: the status is a success.
+   */
   later: boolean;
 }
 
@@ -148,7 +155,7 @@ export interface Snapshot {
   copilotRequestedAt: string | null;
   /** Oldest first. */
   copilotReviews: CopilotReview[];
-  /** The review the gate had the Lovable relay write, standing for Copilot's on the head it read: a pull request's first review. */
+  /** The review the gate had the Lovable relay write, standing for Copilot's on the head it read: this head's, else the newest. */
   lovableReview: { commit: string; submittedAt: string } | null;
   /** The app's last relay failure on this head. */
   appFailure: LovableFailure | null;

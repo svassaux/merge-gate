@@ -23,6 +23,10 @@ import {
   type PrFacts,
   type Rules,
   type WebhookPayload,
+  rulesLabels,
+  handedHead,
+  queueHandOver,
+  type PullRef,
 } from './reviewer.ts';
 import { readQuota } from './snapshot.ts';
 
@@ -69,6 +73,11 @@ const inFlight = new Set<string>();
 // run once that work ends. One per pull request: two requests of one head are one review, and a continuation
 // never takes a person's request's place (waitingAsk).
 const pendingAsks = new Map<string, Asked>();
+/**
+ * A hand-over that came while its pull request was in flight: considered once that ends (after a waiting request),
+ * or it would be lost — the gate hands the head over again only once its "Lovable relit" status has lapsed.
+ */
+const pendingHandOvers = new Map<string, PullRef & { heads: Set<string> }>();
 const unpostedFailures = new Map<string, LovableFailure>();
 // Per pull request, the head whose continuation failed, asked or not: the sweep does not try it every five minutes.
 // A new head replaces it; the sweep forgets a pull request no longer open. In memory only: a restart (a
@@ -182,6 +191,23 @@ async function acknowledge(gh: Api, asked: Asked, log: (message: string) => void
   }
 }
 
+/**
+ * Takes the gate's hand-over label off once the hand-over of `head` is answered (reviewed, or nothing to
+ * review), so that the pull request no longer shows a review handed over. Only tidiness: the decision rests on
+ * the head each hand-over's webhook names, never on the label (rulesLabels), and the gate takes it off itself
+ * before each hand-over. Kept when the pull request has moved on: it may be the new head's. Best effort.
+ */
+async function answerHandOver(gh: Api, number: number, head: string, log: (message: string) => void): Promise<void> {
+  try {
+    const now = await get<PullRequest>(gh, gh.repoPath(`/pulls/${number}`));
+    if (now.head.sha !== head) return log('hand-over label kept: the pull request has moved on');
+    const response = await gh.rest('DELETE', gh.repoPath(`/issues/${number}/labels/${encodeURIComponent(RELAY_LABEL)}`));
+    if (response.status >= 300 && response.status !== 404) throw new Error(`hand-over label: ${response.status}`);
+  } catch (error) {
+    log(`hand-over label error: ${errorText(error)}`);
+  }
+}
+
 /** Whether a login may ask the app for a review: it can write to the repository. */
 async function canWrite(gh: Api, login: string): Promise<boolean> {
   const response = await gh.rest<{ permission?: string }>('GET', gh.repoPath(`/collaborators/${encodeURIComponent(login)}/permission`));
@@ -192,6 +218,8 @@ async function canWrite(gh: Api, login: string): Promise<boolean> {
 interface Look {
   head: string;
   decision: Extract<Decision, { review: true }>;
+  /** The head whose hand-over this pass answers, if any (handedHead). */
+  handed: string | undefined;
 }
 
 /**
@@ -200,7 +228,15 @@ interface Look {
  * that, so that decisions are taken one by one while the reviews run on. A review that had to wait for its
  * slot is decided again once it has one, on the pull request as it is then.
  */
-async function consider(owner: string, repo: string, number: number, force = false, asked?: Asked, decided?: () => void): Promise<void> {
+async function consider(
+  owner: string,
+  repo: string,
+  number: number,
+  force = false,
+  asked?: Asked,
+  decided?: () => void,
+  handOver?: ReadonlySet<string>,
+): Promise<void> {
   // One key per PR whatever the casing: the sweep lists repositories lowercased, a webhook names them as GitHub spells them.
   const key = `${owner}/${repo}#${number}`.toLowerCase();
   if (stopping || !allowed(owner, repo)) return decided?.();
@@ -210,6 +246,9 @@ async function consider(owner: string, repo: string, number: number, force = fal
       const kept = waitingAsk(pending, asked);
       pendingAsks.set(key, kept);
       logLine(key, kept === pending ? 'continuation dropped: a request already waits for this pull request' : 'request queued: already in flight');
+    } else if (handOver !== undefined) {
+      pendingHandOvers.set(key, { owner, repo, number, heads: queueHandOver(pendingHandOvers.get(key)?.heads, handOver) });
+      logLine(key, 'hand-over queued: already in flight');
     } else logLine(key, 'skipped: already in flight');
     return decided?.();
   }
@@ -228,6 +267,7 @@ async function consider(owner: string, repo: string, number: number, force = fal
       return null;
     }
     const head = pr.head.sha;
+    const handed = handedHead(handOver, head);
     // The continuations of an asked review read the head it read: a pull request that moved on since is
     // reviewed when someone asks for its new head.
     if (asked?.round !== undefined && asked.head !== undefined && asked.head !== head) {
@@ -251,7 +291,7 @@ async function consider(owner: string, repo: string, number: number, force = fal
     const facts: PrFacts = {
       head,
       draft: pr.draft,
-      labels: pr.labels.map((l) => l.name),
+      labels: rulesLabels(pr.labels.map((l) => l.name), head, handed, force),
       reviews: reviews.map((r) => ({ login: r.user?.login ?? '', body: r.body ?? '', commit: r.commit_id ?? null })),
       failedOnHead: comments.some((c) => c.user?.login === appLogin && (c.body ?? '').startsWith(`${APP_FAILED_MARK} head=${head} `)),
       finalizedAt: finalizedAt ?? (pr.draft ? null : new Date(pr.created_at)),
@@ -259,15 +299,17 @@ async function consider(owner: string, repo: string, number: number, force = fal
       stalledOnHead: stalledHeads.get(key) === head,
     };
     const rules: Rules = { appLogin, trustedRelayAuthors, neverRequestedMin, requestedSilenceMin };
-    // A synthetic hand-over bypasses timing, but still runs the safety rules first.
-    const decision = shouldReview(force ? { ...facts, labels: [...facts.labels, RELAY_LABEL] } : facts, new Date(), rules, quota, asked?.request);
+    // A hand-over by hand bypasses timing, but still runs the safety rules first (rulesLabels).
+    const decision = shouldReview(facts, new Date(), rules, quota, asked?.request);
     if (!decision.review) {
-      log(`skipped: ${decision.reason}`);
+      log(`skipped: ${decision.reason}${handed !== undefined && handed !== head ? ' (handed over for an earlier head)' : ''}`);
+      // Answered for the head handed over: a late hand-over of an earlier head leaves the current head's label.
+      if (handed !== undefined) await answerHandOver(gh, number, handed, log);
       // A request that waited for the review of this very head is answered by that review: no second note.
       if (asked && !asked.queued) await say(gh, number, `Demande de ${asked.request.by} : Lovable a déjà relu cette version (\`${head.slice(0, 7)}\`), rien de neuf à relire.`, log);
       return null;
     }
-    return { head, decision };
+    return { head, decision, handed };
   };
   try {
     const first = await look();
@@ -281,7 +323,7 @@ async function consider(owner: string, repo: string, number: number, force = fal
       return;
     }
     release = slot.release;
-    const { head, decision } = slot.seen;
+    const { head, decision, handed: handedOver } = slot.seen;
     const headKey = `${key}@${head}`.toLowerCase();
     // A continuation reads only what a review of the head left unread. Unasked, it completes a review the gate
     // already counts: its failure is no failure note. Asked or not, its failure stops the head's continuations.
@@ -308,6 +350,8 @@ async function consider(owner: string, repo: string, number: number, force = fal
     } finally {
       release();
     }
+    // A transient error keeps the label: the gate hands this head over again once its status lapses (20 min).
+    if (handedOver !== undefined && !(ended.kind === 'error' && ended.transient)) await answerHandOver(gh, number, handedOver, log);
     const next = followUp(ended, head, asked, continuation);
     if (next.stall) {
       stalledHeads.set(key, head);
@@ -337,7 +381,10 @@ async function consider(owner: string, repo: string, number: number, force = fal
     inFlight.delete(key);
     const next = pendingAsks.get(key);
     pendingAsks.delete(key);
+    const handed = next ? undefined : pendingHandOvers.get(key);
+    if (handed) pendingHandOvers.delete(key);
     if (next) setImmediate(() => void consider(next.owner, next.repo, next.number, false, next));
+    else if (handed) setImmediate(() => void consider(handed.owner, handed.repo, handed.number, false, undefined, undefined, handed.heads));
   }
 }
 
@@ -385,7 +432,7 @@ async function handleWebhook(raw: Buffer, event: string): Promise<void> {
     const payload = JSON.parse(raw.toString('utf8')) as WebhookPayload;
     const handed = handedOver(event, payload);
     if (handed) {
-      if (allowed(handed.owner, handed.repo)) await consider(handed.owner, handed.repo, handed.number);
+      if (allowed(handed.owner, handed.repo)) await consider(handed.owner, handed.repo, handed.number, false, undefined, undefined, new Set([handed.head]));
       return;
     }
     const owner = payload.repository?.owner?.login;

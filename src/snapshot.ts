@@ -91,7 +91,8 @@ export interface RawPullRequest {
   reviews: Page<{ submittedAt: string | null; commit: { oid: string } | null; comments: { totalCount: number } }>;
   /**
    * The first and the last hundred `COMMENTED` reviews, where the relay's is looked for. Each answer to a
-   * thread is such a review: the relay's, posted once, is among the first on most pull requests, and
+   * thread is such a review: the relay's (one per version it read, plus a continuation where one left files
+   * unread) is among the first on most pull requests, and
    * among the last on one with a long discussion before it — missed only on a pull request with more than
    * two hundred such reviews, where it sits past the first hundred and before the last. Absent from the
    * fixtures recorded before it existed.
@@ -211,11 +212,15 @@ export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapsh
       if (m?.[1] === pr.headRefOid && m[2]) appFailure = m[2] as LovableFailure;
     }
   }
-  const lovable = present([...(pr.gateReviews?.nodes ?? []), ...(pr.lateGateReviews?.nodes ?? [])]).find(
-    (r) =>
-      ((!!viewer && r.author?.login === viewer) || (!!app && r.author?.__typename === 'Bot' && r.author.login === app)) &&
-      r.body.startsWith(LOVABLE_MARK) && r.commit && r.submittedAt,
-  );
+  // The relay reviews each version Copilot cannot: the review of this head when there is one, else the newest.
+  const relayed = present([...(pr.gateReviews?.nodes ?? []), ...(pr.lateGateReviews?.nodes ?? [])])
+    .filter(
+      (r) =>
+        ((!!viewer && r.author?.login === viewer) || (!!app && r.author?.__typename === 'Bot' && r.author.login === app)) &&
+        r.body.startsWith(LOVABLE_MARK) && r.commit && r.submittedAt,
+    )
+    .sort((a, b) => a.submittedAt!.localeCompare(b.submittedAt!));
+  const lovable = relayed.find((r) => r.commit!.oid === pr.headRefOid) ?? relayed.at(-1);
   return {
     id: pr.id,
     number: pr.number,

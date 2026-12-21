@@ -969,7 +969,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       ...(interrupted
         ? [
             '### Relecture Lovable interrompue',
-            `${input.askedBy ? `Relecture demandée sur cette PR par ${input.askedBy}` : scope ? 'Copilot n’a pas relu cette PR' : `Copilot n’a pas relu cette PR (${input.why})`}, et le relais Lovable s’est arrêté en cours de relecture (${interrupted === 'credits' ? 'crédits Lovable épuisés' : 'jeton refusé'}) : voici ce qu’il avait trouvé, pour information. Cette relecture ne compte pas comme la revue de la PR.`,
+            `${input.askedBy ? `Relecture demandée sur cette PR par ${input.askedBy}` : scope ? 'Copilot n’a pas relu cette version de la PR' : `Copilot n’a pas relu cette version de la PR (${input.why})`}, et le relais Lovable s’est arrêté en cours de relecture (${interrupted === 'credits' ? 'crédits Lovable épuisés' : 'jeton refusé'}) : voici ce qu’il avait trouvé, pour information. Cette relecture ne compte pas comme la revue de cette version.`,
           ]
         : [
             `${input.askedBy ? ASKED_MARK : LOVABLE_MARK} head=${input.head} -->`,
@@ -977,7 +977,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
             input.askedBy
               ? `Relecture demandée sur cette PR par ${input.askedBy}, faite par le relais Lovable, payé en crédits Lovable. Elle s’ajoute à la revue de la PR, elle ne la remplace pas.`
               : // An unasked continuation's reason is the service's own, in English: the review it continues gave Copilot's.
-                `Copilot n’a pas relu cette PR${scope ? '' : ` (${input.why})`} : la porte de fusion l’a fait relire par le relais Lovable, payé en crédits Lovable.`,
+                `Copilot n’a pas relu cette version de la PR${scope ? '' : ` (${input.why})`} : la porte de fusion l’a fait relire par le relais Lovable, payé en crédits Lovable.`,
           ]),
       ...(scope
         ? [
@@ -1016,34 +1016,30 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     ].join('\n');
     return { text, rest };
   };
-  // Minutes went by: a review of a head the pull request has left would count for the new one.
-  const now = await gh.rest<{ head?: { sha?: string } } | null>('GET', gh.repoPath(`/pulls/${input.number}`));
-  if (now.status !== 200 || now.data?.head?.sha !== input.head) {
-    log(`Lovable : la tête a bougé pendant la relecture (ou la PR est introuvable), rien n’est posté`);
-    return { kind: 'moved' };
-  }
-  // Unasked, both callers relay only a pull request Copilot never reviewed, on any head: a Copilot review
-  // seen now arrived during the relay. Whether one names this head tells the gate if the head is reviewed.
+  // Unasked, both callers relay only a head Copilot has not reviewed: a Copilot review of this head seen now
+  // arrived during the relay, and stands. One of an earlier head does not: this head still has no review.
   // Every page: the newest review is on the last. A review a person asked for is theirs to have.
   const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'];
-  let seen = false;
   let ofHead = false;
-  let last = '';
-  for (let page = 1; !input.askedBy; page++) {
+  for (let page = 1; !input.askedBy && !ofHead; page++) {
     const batch = await gh.rest<{ user?: { login?: string } | null; state?: string; commit_id?: string }[] | null>('GET', gh.repoPath(`/pulls/${input.number}/reviews?per_page=100&page=${page}`));
     if (batch.status !== 200) break;
     const list = batch.data ?? [];
     for (const r of list) {
       if (!copilotNames.includes(r.user?.login ?? '') || r.state === 'DISMISSED' || r.state === 'PENDING') continue;
-      seen = true;
-      last = r.commit_id ?? '';
-      if (last === input.head) ofHead = true;
+      if (r.commit_id === input.head) ofHead = true;
     }
     if (list.length < 100) break;
   }
-  if (seen) {
-    log(`Lovable : Copilot a relu ${ofHead ? 'cette version' : 'une version antérieure'} de la PR pendant la relecture, rien n’est posté`);
-    return { kind: 'copilot', commit: ofHead ? input.head : last };
+  if (ofHead) {
+    log('Lovable : Copilot a relu cette version de la PR pendant la relecture, rien n’est posté');
+    return { kind: 'copilot', commit: input.head };
+  }
+  // Minutes went by (the reviews' pages too, read just above): a review of a head the pull request has left would count for the new one.
+  const now = await gh.rest<{ head?: { sha?: string } } | null>('GET', gh.repoPath(`/pulls/${input.number}`));
+  if (now.status !== 200 || now.data?.head?.sha !== input.head) {
+    log(`Lovable : la tête a bougé pendant la relecture (ou la PR est introuvable), rien n’est posté`);
+    return { kind: 'moved' };
   }
   const { threads: posted, rest } = await post(gh, input.number, input.head, threads, body);
   const followed = followUps(input.head, rest);

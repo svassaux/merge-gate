@@ -503,6 +503,21 @@ describe('the Lovable review', () => {
     }
   });
 
+  it('posts nothing when the head moves while the reviews are read: the head is read last, just before posting', async () => {
+    class MovingRepo extends FakeRepo {
+      override async rest<T>(method: string, path: string, body?: unknown): Promise<Response<T>> {
+        const answer = await super.rest<T>(method, path, body);
+        if (method === 'GET' && path.replace(this.repoPath(''), '').startsWith('/pulls/9/reviews')) this.head = 'd'.repeat(40);
+        return answer;
+      }
+    }
+    const gh = new MovingRepo();
+    const relay = new FakeRelay();
+    relay.findings = [{ line: ADDED[0]!, severity: 'high', title: 'a real defect' }];
+    assert.deepEqual(await review(gh, relay, options), { kind: 'moved' });
+    assert.equal(gh.posted.length, 0);
+  });
+
   it('posts nothing when Copilot reviewed this head while the relay worked', async () => {
     const gh = new FakeRepo();
     const relay = new FakeRelay();

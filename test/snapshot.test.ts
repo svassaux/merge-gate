@@ -119,6 +119,26 @@ describe('the gate’s own marks', () => {
     assert.equal(parseSnapshot(raw).lovableReview, null, 'the token’s owner unknown: no review counts');
   });
 
+  it('reads the relay’s review of this head when it reviewed several versions, else its newest', () => {
+    const raw = structuredClone(base);
+    const at = (commit: string, when: string) => ({
+      author: { login: 'svassaux' },
+      body: `<!-- merge-gate:lovable-review head=${commit} -->\n### Relecture Lovable`,
+      submittedAt: when,
+      commit: { oid: commit },
+    });
+    const older = 'b'.repeat(40);
+    const newer = 'c'.repeat(40);
+    // GitHub lists them oldest first: the head's review is not the first nor the last here.
+    raw.gateReviews = { nodes: [at(older, '2026-12-21T10:00:00Z'), at(head, '2026-12-21T11:00:00Z'), at(newer, '2026-12-21T12:00:00Z')] };
+    assert.deepEqual(parseSnapshot(raw, 'svassaux').lovableReview, { commit: head, submittedAt: '2026-12-21T11:00:00Z' });
+    // None of this head: the newest of the earlier versions, whatever the order they come in.
+    raw.gateReviews = { nodes: [at(older, '2026-12-21T10:00:00Z'), at(newer, '2026-12-21T12:00:00Z')] };
+    assert.deepEqual(parseSnapshot(raw, 'svassaux').lovableReview, { commit: newer, submittedAt: '2026-12-21T12:00:00Z' });
+    raw.gateReviews = { nodes: [at(newer, '2026-12-21T12:00:00Z'), at(older, '2026-12-21T10:00:00Z')] };
+    assert.deepEqual(parseSnapshot(raw, 'svassaux').lovableReview, { commit: newer, submittedAt: '2026-12-21T12:00:00Z' });
+  });
+
   it('finds the Lovable review among the last reviews when a hundred came before it', () => {
     const raw = structuredClone(base);
     const reply = (i: number) => ({ author: { login: 'svassaux' }, body: `Fixed (${i}).`, submittedAt: '2026-11-19T09:00:00Z', commit: { oid: head } });

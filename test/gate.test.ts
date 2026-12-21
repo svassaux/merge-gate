@@ -686,7 +686,7 @@ describe('the Lovable relay in Copilot’s place', () => {
     assert.ok(gh.calls.includes('DELETE /actions/variables/MERGE_GATE_AWAIT_77'), 'no wake-up is left waiting');
   });
 
-  it('takes a review REST names for an earlier head, before GraphQL lists it, as an earlier version’s', async () => {
+  it('posts the relay’s review when the Copilot review REST shows meanwhile names an earlier head: this head is Lovable’s', async () => {
     const gh = new FakeGitHub(unreviewed());
     gh.quota = OVERAGE;
     const relay: Relay = {
@@ -697,13 +697,12 @@ describe('the Lovable relay in Copilot’s place', () => {
       },
     };
     await withRelay(gh, relay);
-    assert.ok(!gh.calls.includes('POST /pulls/77/reviews'), 'the relay posts nothing');
-    // Copilot is still past its included credits: this later version goes unread, the earlier one stands.
-    assert.equal(gh.statuses.at(-1), 'Prête — CI verte, aucun fil ouvert · relue sur une version précédente (crédits Copilot inclus épuisés, dépassement payant évité)');
-    assert.match(gh.note, /later=1 -->/);
+    assert.ok(gh.calls.includes('POST /pulls/77/reviews'), 'the relay posts its review of this head');
+    assert.equal(gh.statuses.at(-1), 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert');
+    assert.equal(gh.note, '');
   });
 
-  it('asks Copilot for the head when the review that lands during the relay names an earlier head', async () => {
+  it('keeps the relay’s review of this head when a queued request is served on an earlier head meanwhile: Copilot is not asked again', async () => {
     // A request left in the queue on an earlier head is served while the relay reviews this one.
     const pr = unreviewed();
     const copilot = { __typename: 'Bot', login: 'copilot-pull-request-reviewer' };
@@ -720,31 +719,9 @@ describe('the Lovable relay in Copilot’s place', () => {
       },
     };
     await withRelay(gh, relay);
-    assert.ok(!gh.calls.includes('POST /pulls/77/reviews'), 'the relay posts nothing');
-    assert.ok(gh.calls.includes(ASK), 'Copilot is asked for this head');
-    assert.ok(!gh.calls.some((c) => c.startsWith('POST /statuses/') && c.endsWith(' success')));
-    assert.equal(gh.statuses.at(-1), 'Gardée en brouillon — revue Copilot demandée');
-  });
-
-  it('reads the quota again before asking for the head after the relay: credits spent meanwhile hold the request', async () => {
-    const pr = unreviewed();
-    const copilot = { __typename: 'Bot', login: 'copilot-pull-request-reviewer' };
-    pr.reviewRequests.nodes = [{ requestedReviewer: copilot }];
-    pr.timelineItems.nodes.push({ __typename: 'ReviewRequestedEvent', createdAt: new Date(NOW.getTime() - 60 * 60_000).toISOString(), requestedReviewer: copilot });
-    const gh = new FakeGitHub(pr);
-    const relay: Relay = {
-      async json() {
-        gh.pr.reviewRequests.nodes = [];
-        gh.pr.reviews.nodes.push({ submittedAt: NOW.toISOString(), commit: { oid: 'a'.repeat(40) }, comments: { totalCount: 0 } });
-        gh.copilotListed = true;
-        gh.copilotListedOn = 'a'.repeat(40);
-        gh.quota = OVERAGE;
-        return { value: { findings: [] }, usage: { prompt: 1, completion: 1, reasoning: 0 }, model: 'm', ms: 1 } as never;
-      },
-    };
-    await withRelay(gh, relay);
-    assert.ok(!gh.calls.includes(ASK), 'no request on credits already spent');
-    assert.match(gh.statuses.at(-1) ?? '', /^Prête — CI verte, aucun fil ouvert · relue sur une version précédente/);
+    assert.ok(gh.calls.includes('POST /pulls/77/reviews'), 'the relay posts its review of this head');
+    assert.ok(!gh.calls.includes(ASK), 'this head is reviewed: Copilot is not asked');
+    assert.equal(gh.statuses.at(-1), 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert');
   });
 
   it('keeps an earlier version’s review that lands while the relay fails: this head is a later version left unread', async () => {
@@ -758,7 +735,9 @@ describe('the Lovable relay in Copilot’s place', () => {
     };
     await withRelay(gh, relay);
     assert.equal(gh.calls.filter((c) => c.startsWith('POST /statuses/')).at(-1), 'POST /statuses/' + gh.pr.headRefOid + ' success');
-    assert.match(gh.note, /later=1 -->/);
+    // The relay's failure is in the note: the next run reads it and does not call the relay on this head again.
+    assert.match(gh.note, /lovable=credits later=1 -->/);
+    assert.match(gh.note, /Ni de relecture Lovable/);
   });
 
   it('has the relay review one pull request a run: the next waits, held and awaited, for a later run', async () => {
@@ -833,7 +812,7 @@ describe('the Lovable relay in Copilot’s place', () => {
     assert.ok(!gh.calls.includes(ASK) && !gh.calls.includes('addComment') && !gh.calls.includes('updateIssueComment'));
   });
 
-  it('never calls the relay again on a later head — the first version’s relay review stands, this one noted', async () => {
+  it('has the relay review a later head too: Copilot’s credits spent, the earlier version’s relay review does not stand for it', async () => {
     const pr = unreviewed();
     pr.gateReviews = {
       nodes: [{ author: { login: 'svassaux' }, body: `${LOVABLE_MARK} head=${'b'.repeat(40)} -->\n### Relecture Lovable`, submittedAt: '2026-10-02T11:00:00Z', commit: { oid: 'b'.repeat(40) } }],
@@ -842,10 +821,43 @@ describe('the Lovable relay in Copilot’s place', () => {
     gh.quota = OVERAGE;
     const relay = fakeRelay([]);
     await withRelay(gh, relay);
-    assert.equal(relay.calls, 0);
+    assert.ok(relay.calls > 0, 'the relay reviews this version');
     assert.ok(!gh.calls.includes(ASK));
-    assert.ok(gh.calls.includes('addComment'));
-    assert.equal(gh.statuses.at(-1), 'Prête — CI verte, aucun fil ouvert · relue sur une version précédente (crédits Copilot inclus épuisés, dépassement payant évité)');
+    assert.ok(gh.calls.includes('POST /pulls/77/reviews'));
+    assert.equal(gh.statuses.at(-1), 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert');
+  });
+
+  it('opens a later head the relay failed on in success, its note naming both reasons, and never calls the relay on it again', async () => {
+    const pr = unreviewed();
+    pr.gateReviews = {
+      nodes: [{ author: { login: 'svassaux' }, body: `${LOVABLE_MARK} head=${'b'.repeat(40)} -->\n### Relecture Lovable`, submittedAt: '2026-10-02T11:00:00Z', commit: { oid: 'b'.repeat(40) } }],
+    };
+    const gh = new FakeGitHub(pr);
+    gh.quota = OVERAGE;
+    await withRelay(gh, fakeRelay([], new RelayError('credits', 402, 'relais 402')));
+    assert.equal(gh.statuses.at(-1), 'Prête — CI verte, aucun fil ouvert · relue sur une version précédente, celle-ci ni par Copilot ni par Lovable');
+    assert.match(gh.note, /reason=overage lovable=credits later=1 -->/);
+    // The next run reads the note back.
+    gh.pr.comments.nodes.push({ id: 'IC_note', author: { __typename: 'User', login: 'svassaux' }, body: gh.note });
+    const again = fakeRelay([]);
+    await withRelay(gh, again);
+    assert.equal(again.calls, 0);
+    assert.equal(gh.statuses.at(-1), 'Prête — CI verte, aucun fil ouvert · relue sur une version précédente, celle-ci ni par Copilot ni par Lovable');
+  });
+
+  it('asks Copilot again on a later head whose timeout no longer holds, and never the relay its note says failed', async () => {
+    const pr = recorded();
+    pr.reviews.nodes = pr.reviews.nodes.map((r) => r && { ...r, commit: { oid: 'a'.repeat(40) } });
+    // Nothing queued any more: the timeout note no longer holds, but the relay's failure it records does.
+    pr.comments.nodes.push({ id: 'IC_note', author: { __typename: 'User', login: 'svassaux' }, body: noteBody(pr.headRefOid, 'timeout', null, 'credits', true) });
+    const gh = new FakeGitHub(pr);
+    gh.queueAfterRequest = false;
+    const relay = fakeRelay([]);
+    await withRelay(gh, relay);
+    assert.ok(gh.calls.includes(ASK));
+    assert.equal(relay.calls, 0, 'the relay is not asked again on this head');
+    assert.ok(!gh.calls.includes('POST /issues/77/labels'));
+    assert.ok(gh.calls.includes('POST /statuses/' + pr.headRefOid + ' success'));
   });
 });
 
@@ -886,5 +898,21 @@ describe('the pull requests an event concerns', () => {
       { number: 3, draft: true, labels: [{ name: 'merge-gate' }] },
     ]);
     assert.deepEqual(await targets(api, 'workflow_dispatch', { inputs: { pr: '' } }), [1, 3]);
+  });
+});
+
+describe('the note of a later version nobody could review', () => {
+  const HEAD_C = 'c'.repeat(40);
+
+  it('says the relay still tries a new commit while a Copilot request stays queued, where it is installed', () => {
+    // The relay failed on this later head: it is installed, and it reviews the next head Copilot cannot,
+    // a request stuck in Copilot's queue included (reviewState: timeout, then the relay).
+    const last = noteBody(HEAD_C, 'overage', null, 'credits', true).split('\n').at(-1) ?? '';
+    assert.match(last, /sauf quand une demande Copilot reste en file sans réponse : seul le relais Lovable retente alors\./);
+  });
+
+  it('keeps the plain sentence where no relay is installed', () => {
+    const last = noteBody(HEAD_C, 'overage', null, null, true).split('\n').at(-1) ?? '';
+    assert.equal(last, 'Un nouveau commit relance la demande de revue, sauf quand une demande Copilot reste en file sans réponse.');
   });
 });

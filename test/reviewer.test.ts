@@ -9,6 +9,7 @@ import {
   askedBy,
   CONTINUE_AFTER_MS,
   followUp,
+  handedHead,
   handedOver,
   inSlot,
   Installation,
@@ -25,6 +26,8 @@ import {
   type Request,
   type Rules,
   type WebhookPayload,
+  queueHandOver,
+  rulesLabels,
 } from '../src/reviewer.ts';
 
 const NOW = new Date('2026-12-01T12:00:00.000Z');
@@ -44,32 +47,60 @@ function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
 }
 
  describe('fallback reviewer', () => {
-  it('never reviews again after the app reviewed, even on an older head', () => {
-    // Unasked, a marked review of any commit counts.
-    assert.deepEqual(run({ reviews: [{ login: rules.appLogin, body: `${LOVABLE_MARK} head=older -->`, commit: 'b'.repeat(40) }], labels: [RELAY_LABEL] }, exhausted), {
+  it('reviews each later version the gate hands over, never one it did not, never a head twice', () => {
+    const older = { login: rules.appLogin, body: `${LOVABLE_MARK} head=older -->`, commit: 'b'.repeat(40) };
+    assert.deepEqual(run({ reviews: [older], labels: [RELAY_LABEL] }, exhausted), {
+      review: true,
+      why: 'the merge gate handed this version over (Copilot could not review it)',
+    });
+    // Unhanded, an earlier version's review ends the app's own fallbacks: the gate knows whether Copilot was asked.
+    assert.deepEqual(run({ reviews: [older] }, exhausted), {
       review: false,
-      reason: 'already reviewed by the app',
+      reason: 'an earlier version was reviewed: a later one is reviewed when the merge gate hands it over',
+    });
+    assert.deepEqual(run({ reviews: [{ ...older, commit: HEAD }], labels: [RELAY_LABEL] }, exhausted), {
+      review: false,
+      reason: 'already reviewed by the app on this head',
     });
   });
 
   it('counts a marked review by a trusted relay author', () => {
-    assert.deepEqual(run({ reviews: [{ login: 'svassaux', body: `${LOVABLE_MARK} head=older -->` }], labels: [RELAY_LABEL] }, exhausted), {
+    assert.deepEqual(run({ reviews: [{ login: 'svassaux', body: `${LOVABLE_MARK} head=older -->`, commit: HEAD }], labels: [RELAY_LABEL] }, exhausted), {
       review: false,
-      reason: 'already reviewed by the app',
+      reason: 'already reviewed by the app on this head',
     });
     assert.equal(run({ reviews: [{ login: 'svassaux', body: 'Review interrupted' }] }).review, true);
   });
 
   it('counts the mark only while the relay author is trusted', () => {
-    const pr = facts({ reviews: [{ login: 'another-relay', body: LOVABLE_MARK }], labels: [RELAY_LABEL] });
+    const pr = facts({ reviews: [{ login: 'another-relay', body: LOVABLE_MARK, commit: HEAD }], labels: [RELAY_LABEL] });
     assert.deepEqual(shouldReview(pr, NOW, { ...rules, trustedRelayAuthors: ['another-relay'] }, exhausted), {
       review: false,
-      reason: 'already reviewed by the app',
+      reason: 'already reviewed by the app on this head',
     });
     assert.deepEqual(shouldReview(pr, NOW, rules, exhausted), {
       review: true,
-      why: 'the merge gate handed the review over (Copilot could not review)',
+      why: 'the merge gate handed this version over (Copilot could not review it)',
     });
+  });
+
+  it('never counts a review GitHub places on no commit as one of this head', () => {
+    // A null commit is one force-pushed away: the head's own commit always exists.
+    const gone = { body: 'R', commit: null };
+    const earlier = { body: 'R', commit: 'b'.repeat(40) };
+    const handedOver = { review: true, why: 'the merge gate handed this version over (Copilot could not review it)' };
+    assert.deepEqual(run({ reviews: [{ login: COPILOT_LOGIN, ...gone }, { login: COPILOT_LOGIN, ...earlier }], labels: [RELAY_LABEL] }, exhausted), handedOver);
+    assert.deepEqual(run({ reviews: [{ login: rules.appLogin, ...gone, body: `${LOVABLE_MARK} -->` }], labels: [RELAY_LABEL] }, exhausted), handedOver);
+  });
+
+  it('keeps every head handed over while a review is in flight, a late earlier one included', () => {
+    const later = 'c'.repeat(40);
+    const queued = queueHandOver(queueHandOver(undefined, [later]), [HEAD]);
+    assert.deepEqual([...queued], [later, HEAD]);
+    assert.equal(handedHead(queued, later), later, 'the current head is answered, never overwritten by a late one');
+    assert.equal(handedHead(queued, 'd'.repeat(40)), HEAD, 'a head none named answers the latest queued, an earlier head');
+    assert.equal(handedHead(undefined, later), undefined);
+    assert.deepEqual([...queueHandOver(queued, [later])], [HEAD, later], 'a head handed over again is the most recent');
   });
 
   it('does not retry a failed head even when handed over with exhausted quota', () => {
@@ -81,13 +112,13 @@ function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
   });
 
   it('checks existing reviews before a failure on the head', () => {
-    assert.deepEqual(run({ failedOnHead: true, reviews: [{ login: rules.appLogin, body: LOVABLE_MARK }] }), {
+    assert.deepEqual(run({ failedOnHead: true, reviews: [{ login: rules.appLogin, body: LOVABLE_MARK, commit: HEAD }] }), {
       review: false,
-      reason: 'already reviewed by the app',
+      reason: 'already reviewed by the app on this head',
     });
-    assert.deepEqual(run({ failedOnHead: true, reviews: [{ login: COPILOT_LOGIN, body: 'Reviewed' }] }), {
+    assert.deepEqual(run({ failedOnHead: true, reviews: [{ login: COPILOT_LOGIN, body: 'Reviewed', commit: HEAD }] }), {
       review: false,
-      reason: 'Copilot already reviewed',
+      reason: 'Copilot already reviewed this head',
     });
     assert.deepEqual(run({ failedOnHead: true }), {
       review: false,
@@ -96,11 +127,15 @@ function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
   });
 
   for (const login of [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot']) {
-    it(`does not replace an existing review by ${login}`, () => {
-      assert.deepEqual(run({ reviews: [{ login, body: 'Reviewed' }], labels: [RELAY_LABEL] }, exhausted), {
+    it(`does not replace a review of this head by ${login}, and reviews a later head handed over`, () => {
+      assert.deepEqual(run({ reviews: [{ login, body: 'Reviewed', commit: HEAD }], labels: [RELAY_LABEL] }, exhausted), {
         review: false,
-        reason: 'Copilot already reviewed',
+        reason: 'Copilot already reviewed this head',
       });
+      const earlier = { login, body: 'Reviewed', commit: 'b'.repeat(40) };
+      assert.equal(run({ reviews: [earlier], labels: [RELAY_LABEL] }, exhausted).review, true);
+      // Without the hand-over, Copilot's silence on a later version is the gate's to judge.
+      assert.equal(run({ reviews: [earlier], copilotRequestedAt: ago(120) }, exhausted).review, false);
     });
   }
 
@@ -111,7 +146,7 @@ function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
   it('reviews a draft handed over with both labels', () => {
     assert.deepEqual(run({ draft: true, labels: [LABEL, RELAY_LABEL], finalizedAt: null }), {
       review: true,
-      why: 'the merge gate handed the review over (Copilot could not review)',
+      why: 'the merge gate handed this version over (Copilot could not review it)',
     });
   });
 
@@ -168,7 +203,7 @@ function run(overrides: Partial<PrFacts> = {}, quota: Quota | null = null) {
 });
 
 describe('a review a person asks for', () => {
-  const COPILOT_REVIEW = { login: `${COPILOT_LOGIN}[bot]`, body: 'Copilot reviewed.' };
+  const COPILOT_REVIEW = { login: `${COPILOT_LOGIN}[bot]`, body: 'Copilot reviewed.', commit: HEAD };
   const mention: Request = { by: 'svassaux', via: 'mention' };
   const label: Request = { by: 'svassaux', via: 'label' };
   const ask = (overrides: Partial<PrFacts>, request: Request) => shouldReview(facts(overrides), NOW, rules, null, request);
@@ -206,7 +241,9 @@ describe('a review a person asks for', () => {
   it('never lets an asked review stand for the pull request\'s one review', () => {
     // Unasked, the app still stands in for Copilot on a pull request an asked review already read.
     assert.equal(run({ reviews: [by(ASKED_MARK, HEAD)], labels: [RELAY_LABEL] }, exhausted).review, true);
-    assert.equal(run({ reviews: [by(LOVABLE_MARK, 'b'.repeat(40))], labels: [RELAY_LABEL] }, exhausted).review, false);
+    // A stand-in review of an earlier head leaves this one to the gate's hand-over.
+    assert.equal(run({ reviews: [by(LOVABLE_MARK, 'b'.repeat(40))], labels: [RELAY_LABEL] }, exhausted).review, true);
+    assert.equal(run({ reviews: [by(LOVABLE_MARK, 'b'.repeat(40))] }, exhausted).review, false);
   });
 
   describe('asked again on a head whose review left files unread', () => {
@@ -252,7 +289,8 @@ describe('a review a person asks for', () => {
 
     describe('unasked: the continuation of a stand-in review', () => {
       const continued = (only: string[]) => ({ review: true, why: `continuation of the app's review: ${only.length} file(s) left unread on this head`, only });
-      const reviewed = { review: false, reason: 'already reviewed by the app' };
+      const reviewed = { review: false, reason: 'already reviewed by the app on this head' };
+      const earlier = { review: false, reason: 'an earlier version was reviewed: a later one is reviewed when the merge gate hands it over' };
 
       it('reads the files the stand-in review of this head left unread, whatever the labels and the quota', () => {
         assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)], labels: [RELAY_LABEL] }, exhausted), continued(PATHS));
@@ -268,7 +306,7 @@ describe('a review a person asks for', () => {
 
       it('never over Copilot\'s review, on another head, after a continuation failed, nor past the reviews a head may get', () => {
         assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS), COPILOT_REVIEW] }), reviewed);
-        assert.deepEqual(run({ reviews: [{ ...withUnread(LOVABLE_MARK, PATHS), commit: 'b'.repeat(40) }] }), reviewed);
+        assert.deepEqual(run({ reviews: [{ ...withUnread(LOVABLE_MARK, PATHS), commit: 'b'.repeat(40) }] }), earlier);
         assert.deepEqual(run({ reviews: [withUnread(LOVABLE_MARK, PATHS)], stalledOnHead: true }), reviewed);
         const four = Array.from({ length: MAX_REVIEWS_ON_HEAD }, () => withUnread(LOVABLE_MARK, PATHS));
         assert.deepEqual(run({ reviews: four }), reviewed);
@@ -353,7 +391,7 @@ describe('what the service does after a review', () => {
     assert.deepEqual(followUp(reviewed(1, 4), HEAD, undefined, true), {});
   });
 
-  it('posts the gate\'s failure for a stand-in review that failed, not for a transient error the next sweep retries', () => {
+  it('posts the gate\'s failure for a stand-in review that failed, not for a transient error the gate hands over again', () => {
     assert.deepEqual(followUp({ kind: 'failed', failure: 'token', threads: 0 }, HEAD, undefined, false), { failure: 'token' });
     assert.deepEqual(followUp({ kind: 'error', transient: false }, HEAD, undefined, false), { failure: 'unavailable' });
     assert.deepEqual(followUp({ kind: 'error', transient: true }, HEAD, undefined, false), {});
@@ -627,11 +665,12 @@ describe('what asks the app for a review', () => {
   });
 
   it('takes the gate\'s hand-over label as a hand-over, reviewed by the rules', () => {
-    const payload: WebhookPayload = { action: 'labeled', label: { name: RELAY_LABEL }, sender: { login: 'svassaux' }, repository: repo, pull_request: { number: 240 } };
-    assert.deepEqual(handedOver('pull_request', payload), { owner: 'svassaux', repo: 'garmlink', number: 240 });
+    const payload: WebhookPayload = { action: 'labeled', label: { name: RELAY_LABEL }, sender: { login: 'svassaux' }, repository: repo, pull_request: { number: 240, head: { sha: HEAD } } };
+    assert.deepEqual(handedOver('pull_request', payload), { owner: 'svassaux', repo: 'garmlink', number: 240, head: HEAD });
+    assert.equal(handedOver('pull_request', { ...payload, pull_request: { number: 240 } }), null, 'a hand-over names its head');
     assert.equal(handedOver('pull_request', { ...payload, label: { name: ASK_LABEL } }), null);
     assert.equal(handedOver('pull_request', { ...payload, action: 'unlabeled' }), null);
-    assert.equal(handedOver('pull_request', { ...payload, pull_request: { number: -1 } }), null);
+    assert.equal(handedOver('pull_request', { ...payload, pull_request: { number: -1, head: { sha: HEAD } } }), null, 'a pull request number GitHub never gives');
     assert.equal(handedOver('issue_comment', payload), null);
   });
 
@@ -675,5 +714,23 @@ describe('what asks the app for a review', () => {
       exp: nowS + 540,
     });
     assert.equal(verify('RSA-SHA256', Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, 'base64url')), true);
+  });
+});
+
+describe('the hand-over label the rules read', () => {
+  const reviewedBefore = { reviews: [{ login: COPILOT_LOGIN, body: 'Reviewed', commit: 'b'.repeat(40) }] };
+  const decide = (labels: string[], handOver?: string, byHand = false) =>
+    shouldReview(facts({ ...reviewedBefore, labels: rulesLabels(labels, HEAD, handOver, byHand) }), NOW, rules, null).review;
+
+  it('reviews the head a hand-over named', () => {
+    assert.equal(decide([RELAY_LABEL], HEAD), true);
+    assert.equal(decide([], HEAD), true, 'the webhook counts, even once the label is gone');
+    assert.equal(decide([RELAY_LABEL], undefined, true), true, 'a hand-over by hand');
+  });
+
+  it('never a head on the strength of a label left from an earlier one', () => {
+    assert.equal(decide([RELAY_LABEL]), false, 'the sweep finds the label: nothing handed over');
+    assert.equal(decide([RELAY_LABEL], 'c'.repeat(40)), false, 'handed over for an earlier head');
+    assert.deepEqual(rulesLabels(['merge-gate', RELAY_LABEL], HEAD, undefined), ['merge-gate']);
   });
 });

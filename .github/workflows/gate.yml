@@ -38,7 +38,7 @@ on:
       GATE_TOKEN:
         description: A token of the repository owner, whose Copilot credits pay for the reviews (README, Install).
         required: true
-      # Both or neither. Handed over, they let the Lovable relay give a pull request the first review Copilot cannot.
+      # Both or neither. Handed over, they let the Lovable relay review each pushed version Copilot cannot.
       LOVABLE_RELAY_URL:
         description: The Lovable relay's address (README, The Lovable review). Never set on a repository that holds customers' data.
         required: false
