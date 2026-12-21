@@ -1,11 +1,29 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { AppAuth } from './app-auth.ts';
-import { GitHub, HttpError } from './github.ts';
+import { GitHub, HttpError, type Api } from './github.ts';
 import { APP_FAILED_MARK, ASKED_FAILED_MARK, COPILOT_LOGIN, LABEL, type LovableFailure, type Quota } from './model.ts';
 import { LovableRelay } from './relay.ts';
 import { reviewWithLovable } from './review.ts';
-import { ASK_LABEL, askedBy, handedOver, RELAY_LABEL, shouldReview, type Asked, type PrFacts, type Rules, type WebhookPayload } from './reviewer.ts';
+import {
+  ASK_LABEL,
+  askedBy,
+  followUp,
+  handedOver,
+  inSlot,
+  Installation,
+  RELAY_LABEL,
+  REVIEWS_AT_ONCE,
+  shouldReview,
+  Slots,
+  waitingAsk,
+  type Asked,
+  type Decision,
+  type Ended,
+  type PrFacts,
+  type Rules,
+  type WebhookPayload,
+} from './reviewer.ts';
 import { readQuota } from './snapshot.ts';
 
 function required(name: string): string {
@@ -47,10 +65,17 @@ const trustedRelayAuthors = (process.env['TRUSTED_RELAY_AUTHORS'] ?? 'svassaux')
 const quotaToken = process.env['COPILOT_QUOTA_TOKEN'];
 const inFlight = new Set<string>();
 // A person's request (already checked: they can write) that arrived while the same pull request was in
-// flight — a sweep reading it, say — or whose head moved during its review: run once that work ends. One per
-// pull request: two requests of one head are one review.
+// flight — a sweep reading it, say — or whose head moved during its review, or a continuation due meanwhile:
+// run once that work ends. One per pull request: two requests of one head are one review, and a continuation
+// never takes a person's request's place (waitingAsk).
 const pendingAsks = new Map<string, Asked>();
 const unpostedFailures = new Map<string, LovableFailure>();
+// Per pull request, the head whose continuation failed, asked or not: the sweep does not try it every five minutes.
+// A new head replaces it; the sweep forgets a pull request no longer open. In memory only: a restart (a
+// deploy) tries once more, and a person can always ask.
+const stalledHeads = new Map<string, string>();
+// Relay reviews at once, the service's whole: the sweep starts one for each pull request that needs it.
+const reviewSlots = new Slots(REVIEWS_AT_ONCE);
 let quota: Quota | null = null;
 let sweeping = false;
 let stopping = false;
@@ -67,13 +92,13 @@ function allowed(owner: string, repo: string): boolean {
   return repos.includes(`${owner}/${repo}`.toLowerCase());
 }
 
-async function get<T>(gh: GitHub, path: string): Promise<T> {
+async function get<T>(gh: Api, path: string): Promise<T> {
   const response = await gh.rest<T>('GET', path);
   if (response.status < 200 || response.status >= 300) throw new Error(`GET ${path}: ${response.status}`);
   return response.data;
 }
 
-async function pages<T>(gh: GitHub, path: string): Promise<T[]> {
+async function pages<T>(gh: Api, path: string): Promise<T[]> {
   const items: T[] = [];
   for (let page = 1; ; page++) {
     const batch = await get<T[]>(gh, `${path}&page=${page}`);
@@ -83,7 +108,7 @@ async function pages<T>(gh: GitHub, path: string): Promise<T[]> {
   }
 }
 
-async function postFailure(gh: GitHub, number: number, head: string, failure: LovableFailure, log: (message: string) => void, key: string): Promise<void> {
+async function postFailure(gh: Api, number: number, head: string, failure: LovableFailure, log: (message: string) => void, key: string): Promise<void> {
   try {
     const path = gh.repoPath(`/issues/${number}/comments`);
     const response = await gh.rest('POST', path, {
@@ -98,7 +123,7 @@ async function postFailure(gh: GitHub, number: number, head: string, failure: Lo
 }
 
 /** Says on the pull request that an asked review failed. Best effort: nothing but the asker reads it. */
-async function postAskedFailure(gh: GitHub, number: number, head: string, failure: LovableFailure, by: string, partial: boolean, log: (message: string) => void): Promise<void> {
+async function postAskedFailure(gh: Api, number: number, head: string, failure: LovableFailure, by: string, partial: boolean, log: (message: string) => void): Promise<void> {
   const posted = partial ? 'ce qu’elle avait trouvé avant l’arrêt est posté pour information' : 'rien n’est posté';
   await say(gh, number, `${ASKED_FAILED_MARK} head=${head} failure=${failure} -->\n\nLa relecture Lovable demandée par ${by} n’a pas abouti sur cette version (${failure}) : ${posted} ; la demander de nouveau la relance.`, log);
 }
@@ -133,7 +158,7 @@ function latest(events: TimelineEvent[]): Date | null {
 const MAX_BODY = 5 * 1024 * 1024;
 
 /** A comment on the pull request. Best effort: what the app does next does not depend on it. */
-async function say(gh: GitHub, number: number, body: string, log: (message: string) => void): Promise<void> {
+async function say(gh: Api, number: number, body: string, log: (message: string) => void): Promise<void> {
   try {
     const response = await gh.rest('POST', gh.repoPath(`/issues/${number}/comments`), { body });
     if (response.status < 200 || response.status >= 300) throw new Error(`comment: ${response.status}`);
@@ -143,7 +168,7 @@ async function say(gh: GitHub, number: number, body: string, log: (message: stri
 }
 
 /** Acknowledges a request the moment it is taken: 👀 on the comment that asked, or the ask label taken off. */
-async function acknowledge(gh: GitHub, asked: Asked, log: (message: string) => void): Promise<void> {
+async function acknowledge(gh: Api, asked: Asked, log: (message: string) => void): Promise<void> {
   try {
     const response =
       asked.request.via === 'label'
@@ -158,39 +183,64 @@ async function acknowledge(gh: GitHub, asked: Asked, log: (message: string) => v
 }
 
 /** Whether a login may ask the app for a review: it can write to the repository. */
-async function canWrite(gh: GitHub, login: string): Promise<boolean> {
+async function canWrite(gh: Api, login: string): Promise<boolean> {
   const response = await gh.rest<{ permission?: string }>('GET', gh.repoPath(`/collaborators/${encodeURIComponent(login)}/permission`));
   return response.status === 200 && ['admin', 'maintain', 'write'].includes(response.data?.permission ?? '');
 }
 
-async function consider(owner: string, repo: string, number: number, force = false, asked?: Asked): Promise<void> {
+/** What a look at the pull request decided: review `head` as `decision` says. */
+interface Look {
+  head: string;
+  decision: Extract<Decision, { review: true }>;
+}
+
+/**
+ * Decides whether the app reviews the pull request now, and reviews it. `decided` is called once the decision
+ * is made, before the review waits for its slot (or at the end, when there is no review): the sweep awaits
+ * that, so that decisions are taken one by one while the reviews run on. A review that had to wait for its
+ * slot is decided again once it has one, on the pull request as it is then.
+ */
+async function consider(owner: string, repo: string, number: number, force = false, asked?: Asked, decided?: () => void): Promise<void> {
   // One key per PR whatever the casing: the sweep lists repositories lowercased, a webhook names them as GitHub spells them.
   const key = `${owner}/${repo}#${number}`.toLowerCase();
-  if (stopping || !allowed(owner, repo)) return;
+  if (stopping || !allowed(owner, repo)) return decided?.();
   if (inFlight.has(key)) {
-    if (asked) pendingAsks.set(key, { ...asked, queued: true });
-    logLine(key, asked ? 'request queued: already in flight' : 'skipped: already in flight');
-    return;
+    if (asked) {
+      const pending = pendingAsks.get(key);
+      const kept = waitingAsk(pending, asked);
+      pendingAsks.set(key, kept);
+      logLine(key, kept === pending ? 'continuation dropped: a request already waits for this pull request' : 'request queued: already in flight');
+    } else logLine(key, 'skipped: already in flight');
+    return decided?.();
   }
   inFlight.add(key);
   const log = (message: string) => logLine(key, message);
-  let gh: GitHub | undefined;
+  // Its token is asked for again once old: a review may wait hours for its slot, then run past a token's hour.
+  const gh = new Installation(owner, repo, () => auth.installationToken(owner, repo), (token) => new GitHub(token, owner, repo));
   let started = false;
-  try {
-    gh = new GitHub(await auth.installationToken(owner, repo), owner, repo);
+  let release: (() => void) | undefined;
+  /** Reads the pull request and decides on it; null when there is nothing to review (logged, and said to the asker). */
+  const look = async (): Promise<Look | null> => {
     const pr = await get<PullRequest>(gh, gh.repoPath(`/pulls/${number}`));
     if (pr.state !== 'open') {
+      stalledHeads.delete(key);
       log('skipped: pull request is not open');
-      return;
+      return null;
     }
     const head = pr.head.sha;
+    // The continuations of an asked review read the head it read: a pull request that moved on since is
+    // reviewed when someone asks for its new head.
+    if (asked?.round !== undefined && asked.head !== undefined && asked.head !== head) {
+      log('skipped: continuation of a review of an earlier head');
+      return null;
+    }
     const headKey = `${key}@${head}`.toLowerCase();
     const pendingFailure = unpostedFailures.get(headKey);
     if (pendingFailure !== undefined) {
       await postFailure(gh, number, head, pendingFailure, log, headKey);
       if (!asked) {
         log('skipped: failure comment pending, retried');
-        return;
+        return null;
       }
     }
     const appLogin = await auth.appLogin();
@@ -206,6 +256,7 @@ async function consider(owner: string, repo: string, number: number, force = fal
       failedOnHead: comments.some((c) => c.user?.login === appLogin && (c.body ?? '').startsWith(`${APP_FAILED_MARK} head=${head} `)),
       finalizedAt: finalizedAt ?? (pr.draft ? null : new Date(pr.created_at)),
       copilotRequestedAt: latest(timeline.filter((e) => e.event === 'review_requested' && [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'].includes(e.requested_reviewer?.login ?? ''))),
+      stalledOnHead: stalledHeads.get(key) === head,
     };
     const rules: Rules = { appLogin, trustedRelayAuthors, neverRequestedMin, requestedSilenceMin };
     // A synthetic hand-over bypasses timing, but still runs the safety rules first.
@@ -214,35 +265,75 @@ async function consider(owner: string, repo: string, number: number, force = fal
       log(`skipped: ${decision.reason}`);
       // A request that waited for the review of this very head is answered by that review: no second note.
       if (asked && !asked.queued) await say(gh, number, `Demande de ${asked.request.by} : Lovable a déjà relu cette version (\`${head.slice(0, 7)}\`), rien de neuf à relire.`, log);
+      return null;
+    }
+    return { head, decision };
+  };
+  try {
+    const first = await look();
+    if (!first) return;
+    decided?.();
+    // Every slot taken: minutes, hours even, may go by before one frees. Copilot may review the pull request,
+    // its head move or it close meanwhile: it is decided again as it is then, before the relay spends.
+    const slot = await inSlot(reviewSlots, first, look, () => stopping);
+    if (!slot) {
+      if (stopping) log('skipped: the service is stopping');
       return;
     }
-    const why = force ? 'asked by hand' : decision.why;
-    log(`review: ${why}`);
-    const input = { number, head, why, ...(decision.askedBy !== undefined ? { askedBy: decision.askedBy } : {}) };
+    release = slot.release;
+    const { head, decision } = slot.seen;
+    const headKey = `${key}@${head}`.toLowerCase();
+    // A continuation reads only what a review of the head left unread. Unasked, it completes a review the gate
+    // already counts: its failure is no failure note. Asked or not, its failure stops the head's continuations.
+    const continuation = decision.only !== undefined;
+    const why = force && !continuation ? 'asked by hand' : decision.why;
+    const input = {
+      number,
+      head,
+      why,
+      ...(decision.askedBy !== undefined ? { askedBy: decision.askedBy } : {}),
+      ...(decision.only !== undefined ? { only: decision.only } : {}),
+      ...(decision.after !== undefined ? { after: decision.after } : {}),
+    };
     started = true;
+    let ended: Ended;
     try {
+      log(`review: ${why}`);
       const outcome = await reviewWithLovable(gh, new LovableRelay(relayUrl, relayToken, `reviewer:${repo}`), input, { log });
-      log(`outcome: ${outcome.kind}`);
-      if (asked) {
-        // An asked review is the asker's: its head moving reviews the new one, its failure is said to them.
-        if (outcome.kind === 'moved') pendingAsks.set(key, { ...asked, queued: false });
-        if (outcome.kind === 'failed') await postAskedFailure(gh, number, head, outcome.failure, asked.request.by, outcome.threads > 0, log);
-      } else if (outcome.kind !== 'reviewed' && 'failure' in outcome) {
-        await postFailure(gh, number, head, outcome.failure, log, headKey);
-      }
+      log(`outcome: ${outcome.kind}${outcome.kind === 'reviewed' ? ` (${outcome.read} file(s) read, ${outcome.unread} unread)` : ''}`);
+      ended = outcome;
     } catch (error) {
-      if (asked) await postAskedFailure(gh, number, head, 'unavailable', asked.request.by, false, log);
-      else if (!(error instanceof HttpError && error.transient)) await postFailure(gh, number, head, 'unavailable', log, headKey);
-      throw error;
+      ended = { kind: 'error', transient: error instanceof HttpError && error.transient };
+      log(`review error: ${errorText(error)}`);
+    } finally {
+      release();
+    }
+    const next = followUp(ended, head, asked, continuation);
+    if (next.stall) {
+      stalledHeads.set(key, head);
+      log('continuation failed: the files stay listed unread on the review');
+    }
+    if (next.askedFailure && asked) await postAskedFailure(gh, number, head, next.askedFailure.failure, asked.request.by, next.askedFailure.partial, log);
+    if (next.failure) await postFailure(gh, number, head, next.failure, log, headKey);
+    if (next.again) {
+      const again = next.again;
+      if (again.after === 0) pendingAsks.set(key, again.asked);
+      else {
+        log(`continuation ${again.asked.round ?? 0} in ${Math.round(again.after / 60_000)} min: files left unread`);
+        setTimeout(() => void consider(owner, repo, number, false, again.asked), again.after).unref();
+      }
     }
   } catch (error) {
     log(`error: ${errorText(error)}`);
     // A request already acknowledged (👀, label taken off) that could not even start is said to its asker,
     // or it would be lost without a word; the sweep never takes a person's request back.
-    if (asked && !started && gh) {
+    if (asked && !started) {
       await say(gh, number, `Demande de ${asked.request.by} : la relecture Lovable n’a pas pu démarrer (erreur notée dans les journaux du service) ; la demander de nouveau la relance.`, log);
     }
   } finally {
+    // Freed once whatever frees it: a throw between the slot and the review gives it back here.
+    release?.();
+    decided?.();
     inFlight.delete(key);
     const next = pendingAsks.get(key);
     pendingAsks.delete(key);
@@ -262,9 +353,14 @@ async function sweep(): Promise<void> {
       try {
         const gh = new GitHub(await auth.installationToken(owner, repo), owner, repo);
         const pulls = await pages<PullRequest>(gh, gh.repoPath('/pulls?state=open&per_page=100'));
+        const open = new Set(pulls.map((pr) => `${owner}/${repo}#${pr.number}`.toLowerCase()));
+        for (const k of stalledHeads.keys()) if (k.startsWith(`${repository}#`) && !open.has(k)) stalledHeads.delete(k);
+        // One decision at a time, never one review at a time: a review of a large pull request lasts long
+        // enough to hold every other one back. The reviews share the service's slots (REVIEWS_AT_ONCE), each
+        // pull request reviewed once at a time (inFlight).
         for (const pr of pulls) {
           if (stopping) break;
-          await consider(owner, repo, pr.number);
+          await new Promise<void>((resolve) => void consider(owner, repo, pr.number, false, undefined, resolve));
         }
       } catch (error) {
         logLine(repository, `sweep skipped: ${errorText(error)}`);

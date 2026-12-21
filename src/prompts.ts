@@ -27,6 +27,46 @@ export const FINDINGS_SCHEMA = {
   required: ['findings'],
 } as const;
 
+/** At most this many facts per part: the ones likeliest to disagree with another part come first. */
+export const FACTS_PER_PART = 12;
+
+export const FACT_PROPERTIES = {
+  key: { type: 'string', description: 'What the fact is about, as the code names it: a function, column, table, setting, environment variable, route, payload field, constant, message key, file or rule.' },
+  path: { type: 'string', description: 'The file of this part the fact sits in, exactly as its header names it.' },
+  line: { type: 'integer', description: 'The new-file line number the fact sits on.' },
+  fact: { type: 'string', description: 'What this part defines, assumes or promises about it, with the exact name or value used here — one sentence, at most 200 characters.' },
+} as const;
+
+/** The first readers' answer when the review compares its parts: their findings, and the facts of their part another part must agree with. */
+export const FINDINGS_FACTS_SCHEMA = {
+  type: 'object',
+  properties: {
+    findings: FINDINGS_SCHEMA.properties.findings,
+    facts: { type: 'array', items: { type: 'object', properties: FACT_PROPERTIES, required: Object.keys(FACT_PROPERTIES) } },
+  },
+  required: ['findings', 'facts'],
+} as const;
+
+/** A finding between two parts: anchored on one side, the other side named. */
+export const COMPARE_SCHEMA = {
+  type: 'object',
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          ...FINDING_PROPERTIES,
+          other_path: { type: 'string', description: 'The file of the other side of the disagreement.' },
+          other_line: { type: 'integer', description: 'The line of the other side, as its fact gives it.' },
+        },
+        required: [...Object.keys(FINDING_PROPERTIES), 'other_path', 'other_line'],
+      },
+    },
+  },
+  required: ['findings'],
+} as const;
+
 export const VERDICTS_SCHEMA = {
   type: 'object',
   properties: {
@@ -111,7 +151,14 @@ export interface ChunkText {
   files: { path: string; diff: string; content: string | null; part?: string }[];
 }
 
-export function finderPrompt(pr: PullRequestText, chunk: ChunkText): string {
+const FACTS_ASK = `Facts: besides the findings, list in "facts" at most ${FACTS_PER_PART} things the files of THIS part define, assume or promise that a file of ANOTHER part of the pull request must agree with — the likeliest to disagree first, each with the exact name or value used here:
+- a name, key, column, table, setting, environment variable, route, payload field or message key, and how this part spells, types or fills it;
+- a rule, value or list this part keeps that another file keeps a copy of (code and its test table, code and its documentation, one rule in two services or two languages);
+- what this part relies on another file to provide, call, write, validate, clean up or delete;
+- a promise its prose makes (documentation, comment, changelog, public text) about code that lives elsewhere.
+Only facts another part could contradict: none about code private to this part. An empty list is a valid answer.`;
+
+export function finderPrompt(pr: PullRequestText, chunk: ChunkText, facts = false): string {
   const files = chunk.files.map((f) =>
     [
       `===== FILE ${f.path}${f.part ? ` (diff part ${f.part})` : ''} =====`,
@@ -125,6 +172,7 @@ export function finderPrompt(pr: PullRequestText, chunk: ChunkText): string {
     `Files changed by the pull request (${chunk.allFiles.length}): ${chunk.allFiles.join(', ')}`,
     `This call holds ${chunk.part}. Review these files:`,
     ...files,
+    ...(facts ? [FACTS_ASK] : []),
   ].join('\n\n');
 }
 
@@ -148,11 +196,33 @@ export function crossPrompt(pr: PullRequestText, diffs: { path: string; diff: st
   ].join('\n\n');
 }
 
+export const COMPARE_SYSTEM = `You are a senior software engineer reviewing a large pull request for the defects that only show between its parts. Other reviewers read each part in depth, with the full content of its files when it fit in their call (else its diff alone), and noted the facts of their part that another part must agree with: what it defines, assumes or promises, with the exact name or value. You see their notes, sorted by what they are about, and compare them across parts. Think hard.
+
+Look for:
+- one name, key, column, setting, route, payload field or message key spelled, typed or filled one way in one part and another way in another;
+- one rule, value or list kept in two places (two copies, two services, two languages, code and its test table, code and its documentation) that differ;
+- a promise of a document or a comment in one part that another part's code does not keep;
+- something one part relies on (exists, is called, is written, is validated, is cleaned up) that a note of another part says it does not provide, or removes — a part noting nothing about it proves nothing: each notes a dozen facts at most;
+- a change one part makes that a related part does not follow.
+
+Compare facts of DIFFERENT parts only: a defect inside one part is its own reviewer's. A note is a summary, not the code: report a disagreement only when the notes show it plainly, and say which two facts disagree. Anchor each finding on one side (the path and line of its fact) and give the other side in other_path and other_line.
+
+${RULES}`;
+
+export function comparePrompt(pr: PullRequestText, notes: string[], sheet: string): string {
+  return [
+    header(pr),
+    `The parts' notes (${notes.length}${sheet ? `, ${sheet}` : ''}), sorted by what they are about — "[part N] what it is about · path:line — the fact":`,
+    notes.join('\n'),
+  ].join('\n\n');
+}
+
 export const VERIFIER_SYSTEM = `You verify candidate review findings that other reviewers proposed on a pull request. Only what you keep is posted, as review threads the author must answer: a false positive wastes their time, a missed real defect ships. Think hard and check each candidate against the code itself.
 
 For each candidate:
 - keep it only if the defect is real, caused or touched by this pull request, and worth a thread: trace the code to confirm the failure it describes;
 - reject it when the code already handles the case (say where), when it is speculative, a matter of style or taste, outside the change, or a duplicate of another candidate (keep the clearest one, reject the others as "duplicate of #id");
+- a candidate with "other" says two places disagree: the code of both is given; keep it only if they really do, in a way that breaks something;
 - when you keep it, return the final comment: correct the path and the line to the exact diff line the defect sits on (a number printed left of a "+" or context line), set the severity honestly, and rewrite title, explanation and fix so they are precise, short and checkable — in the language of the pull request's title and description.
 
 Return one verdict for every candidate id.`;
@@ -166,6 +236,8 @@ export interface CandidateText {
   title: string;
   explanation: string;
   fix: string;
+  /** The other side of a disagreement between two places, `path:line`. */
+  other?: string;
 }
 
 export function verifierPrompt(pr: PullRequestText, chunk: ChunkText, candidates: CandidateText[]): string {

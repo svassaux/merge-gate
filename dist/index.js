@@ -107,6 +107,13 @@ var NOTE_MARK = "<!-- merge-gate:unreviewed";
 var LOVABLE_MARK = "<!-- merge-gate:lovable-review";
 var ASKED_MARK = "<!-- merge-gate:lovable-asked";
 var APP_FAILED_MARK = "<!-- lovable-reviewer:failed";
+var UNREAD_HEADING = "#### Non relus";
+var LINE_BREAK = /[\n\r\u2028\u2029]/;
+function unreadItem(path) {
+  if (!LINE_BREAK.test(path)) return `- \`${path}\``;
+  return `- ${JSON.stringify(path).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")}`;
+}
+var LIST_CUT = "- \u2026 et";
 var AWAIT_PREFIX = "MERGE_GATE_AWAIT_";
 var COPILOT_TIMEOUT_MIN = 20;
 var RULESET_GRACE_MIN = 5;
@@ -204,9 +211,11 @@ ${h}` : h;
   if (current) pieces.push(current);
   return pieces;
 }
+var PATH_ORDER = new Intl.Collator("en");
+var comparePaths = (a, b) => PATH_ORDER.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 function pack(units, budget) {
   const fitted = [];
-  for (const u of [...units].sort((a, b) => a.path.localeCompare(b.path))) {
+  for (const u of [...units].sort((a, b) => comparePaths(a.path, b.path))) {
     if (weight(u) <= budget) fitted.push(u);
     else if (weight({ ...u, content: null }) <= budget) fitted.push({ ...u, content: null });
     else {
@@ -240,6 +249,12 @@ function anchor(line, a, reach = 3) {
   return null;
 }
 
+// src/reviewer.ts
+var RELAY_LABEL = "relay-review";
+var CONTINUE_AFTER_MS = 2 * 6e4;
+var TOKEN_USE_MS = 20 * 6e4;
+var ASK_LABEL = "lovable-review";
+
 // src/prompts.ts
 var FINDING_PROPERTIES = {
   path: { type: "string", description: "The file, exactly as its header names it." },
@@ -256,6 +271,39 @@ var FINDINGS_SCHEMA = {
     findings: {
       type: "array",
       items: { type: "object", properties: FINDING_PROPERTIES, required: Object.keys(FINDING_PROPERTIES) }
+    }
+  },
+  required: ["findings"]
+};
+var FACTS_PER_PART = 12;
+var FACT_PROPERTIES = {
+  key: { type: "string", description: "What the fact is about, as the code names it: a function, column, table, setting, environment variable, route, payload field, constant, message key, file or rule." },
+  path: { type: "string", description: "The file of this part the fact sits in, exactly as its header names it." },
+  line: { type: "integer", description: "The new-file line number the fact sits on." },
+  fact: { type: "string", description: "What this part defines, assumes or promises about it, with the exact name or value used here \u2014 one sentence, at most 200 characters." }
+};
+var FINDINGS_FACTS_SCHEMA = {
+  type: "object",
+  properties: {
+    findings: FINDINGS_SCHEMA.properties.findings,
+    facts: { type: "array", items: { type: "object", properties: FACT_PROPERTIES, required: Object.keys(FACT_PROPERTIES) } }
+  },
+  required: ["findings", "facts"]
+};
+var COMPARE_SCHEMA = {
+  type: "object",
+  properties: {
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          ...FINDING_PROPERTIES,
+          other_path: { type: "string", description: "The file of the other side of the disagreement." },
+          other_line: { type: "integer", description: "The line of the other side, as its fact gives it." }
+        },
+        required: [...Object.keys(FINDING_PROPERTIES), "other_path", "other_line"]
+      }
     }
   },
   required: ["findings"]
@@ -319,7 +367,13 @@ var FINDER_SYSTEM = `You are a senior software engineer doing the review of this
 ${CHECKLIST}
 
 ${RULES}`;
-function finderPrompt(pr, chunk) {
+var FACTS_ASK = `Facts: besides the findings, list in "facts" at most ${FACTS_PER_PART} things the files of THIS part define, assume or promise that a file of ANOTHER part of the pull request must agree with \u2014 the likeliest to disagree first, each with the exact name or value used here:
+- a name, key, column, table, setting, environment variable, route, payload field or message key, and how this part spells, types or fills it;
+- a rule, value or list this part keeps that another file keeps a copy of (code and its test table, code and its documentation, one rule in two services or two languages);
+- what this part relies on another file to provide, call, write, validate, clean up or delete;
+- a promise its prose makes (documentation, comment, changelog, public text) about code that lives elsewhere.
+Only facts another part could contradict: none about code private to this part. An empty list is a valid answer.`;
+function finderPrompt(pr, chunk, facts = false) {
   const files = chunk.files.map(
     (f) => [
       `===== FILE ${f.path}${f.part ? ` (diff part ${f.part})` : ""} =====`,
@@ -333,7 +387,8 @@ ${f.content}`
     header(pr),
     `Files changed by the pull request (${chunk.allFiles.length}): ${chunk.allFiles.join(", ")}`,
     `This call holds ${chunk.part}. Review these files:`,
-    ...files
+    ...files,
+    ...facts ? [FACTS_ASK] : []
   ].join("\n\n");
 }
 var CROSS_SYSTEM = `You are a senior software engineer reviewing a whole pull request for the defects that only show across files. Other reviewers read each file in depth; you look at the change as a whole. Think hard.
@@ -355,11 +410,31 @@ function crossPrompt(pr, diffs, cut2) {
 ${d.diff}`)
   ].join("\n\n");
 }
+var COMPARE_SYSTEM = `You are a senior software engineer reviewing a large pull request for the defects that only show between its parts. Other reviewers read each part in depth, with the full content of its files when it fit in their call (else its diff alone), and noted the facts of their part that another part must agree with: what it defines, assumes or promises, with the exact name or value. You see their notes, sorted by what they are about, and compare them across parts. Think hard.
+
+Look for:
+- one name, key, column, setting, route, payload field or message key spelled, typed or filled one way in one part and another way in another;
+- one rule, value or list kept in two places (two copies, two services, two languages, code and its test table, code and its documentation) that differ;
+- a promise of a document or a comment in one part that another part's code does not keep;
+- something one part relies on (exists, is called, is written, is validated, is cleaned up) that a note of another part says it does not provide, or removes \u2014 a part noting nothing about it proves nothing: each notes a dozen facts at most;
+- a change one part makes that a related part does not follow.
+
+Compare facts of DIFFERENT parts only: a defect inside one part is its own reviewer's. A note is a summary, not the code: report a disagreement only when the notes show it plainly, and say which two facts disagree. Anchor each finding on one side (the path and line of its fact) and give the other side in other_path and other_line.
+
+${RULES}`;
+function comparePrompt(pr, notes, sheet) {
+  return [
+    header(pr),
+    `The parts' notes (${notes.length}${sheet ? `, ${sheet}` : ""}), sorted by what they are about \u2014 "[part N] what it is about \xB7 path:line \u2014 the fact":`,
+    notes.join("\n")
+  ].join("\n\n");
+}
 var VERIFIER_SYSTEM = `You verify candidate review findings that other reviewers proposed on a pull request. Only what you keep is posted, as review threads the author must answer: a false positive wastes their time, a missed real defect ships. Think hard and check each candidate against the code itself.
 
 For each candidate:
 - keep it only if the defect is real, caused or touched by this pull request, and worth a thread: trace the code to confirm the failure it describes;
 - reject it when the code already handles the case (say where), when it is speculative, a matter of style or taste, outside the change, or a duplicate of another candidate (keep the clearest one, reject the others as "duplicate of #id");
+- a candidate with "other" says two places disagree: the code of both is given; keep it only if they really do, in a way that breaks something;
 - when you keep it, return the final comment: correct the path and the line to the exact diff line the defect sits on (a number printed left of a "+" or context line), set the severity honestly, and rewrite title, explanation and fix so they are precise, short and checkable \u2014 in the language of the pull request's title and description.
 
 Return one verdict for every candidate id.`;
@@ -484,12 +559,19 @@ var LovableRelay = class {
 var DEEP = { id: "openai/gpt-6.2-astra", label: "GPT-6.2 astra", ladder: ["high", "medium", "low"] };
 var SECOND = { id: "openai/gpt-6.2-sol", label: "GPT-6.2 sol", ladder: ["high", "medium", "low"] };
 var WIDE = { id: "google/gemini-4-argon", label: "Gemini 4 argon", ladder: ["medium", null] };
+var WHOLE = { ...DEEP, ladder: ["medium", "low"], lane: "whole" };
 var LIMITS = {
   chunk: 36e3,
   cross: 9e4,
   concurrency: 3,
-  find: 6 * 6e4,
+  call: 9e4,
+  find: 10 * 6e4,
   verify: 12 * 6e4,
+  ceiling: 3 * 60 * 6e4,
+  reserve: 15 * 6e4,
+  passes: 3,
+  pause: 6e4,
+  sick: 6,
   threads: 25,
   batch: 10
 };
@@ -587,7 +669,7 @@ var Session = class {
   #clock;
   #log;
   #concurrency;
-  /** Per model, the rung its calls start at: lowered after two timeouts at one rung. */
+  /** Per lane of calls (a model's, unless its spec names another), the rung they start at: lowered after two timeouts at one rung. */
   #start = /* @__PURE__ */ new Map();
   #timeouts = /* @__PURE__ */ new Map();
   constructor(relay, clock, log, concurrency) {
@@ -598,7 +680,8 @@ var Session = class {
   }
   /** One answer from `spec`, down its effort ladder; null when every rung failed or time ran out. */
   async ask(spec, task, system, user, schema, deadline) {
-    for (let rung = this.#start.get(spec.id) ?? 0; rung < spec.ladder.length; rung++) {
+    const lane = spec.lane ?? spec.id;
+    for (let rung = this.#start.get(lane) ?? 0; rung < spec.ladder.length; rung++) {
       if (this.fatal || this.#clock() >= deadline) return null;
       const effort = spec.ladder[rung] ?? null;
       this.tally.calls++;
@@ -623,37 +706,71 @@ var Session = class {
         }
         if (e.kind === "rate") return null;
         if (e.kind === "timeout") {
-          const key = `${spec.id}#${rung}`;
+          const key = `${lane}#${rung}`;
           const n = (this.#timeouts.get(key) ?? 0) + 1;
           this.#timeouts.set(key, n);
-          if (n >= 2 && (this.#start.get(spec.id) ?? 0) <= rung) this.#start.set(spec.id, rung + 1);
+          if (n >= 2 && (this.#start.get(lane) ?? 0) <= rung) this.#start.set(lane, rung + 1);
         }
       }
     }
     return null;
   }
-  /** Runs the tasks in order, a few at a time; none starts past `deadline` or after a fatal answer. */
-  async run(tasks, deadline) {
+  /** Every model starts at the top of its ladder again: after a pause, or for another kind of call, the relay may answer as before. */
+  fresh() {
+    this.#start.clear();
+    this.#timeouts.clear();
+  }
+  /**
+   * Runs the tasks in order, a few at a time; none starts past `deadline`, after a fatal answer, or once
+   * `stop` says so. Returns how many did their work: a task that finds nothing left to do answers 'skipped'.
+   */
+  async run(tasks, deadline, stop = () => false) {
     let started = 0;
     await each(tasks, this.#concurrency, async (task) => {
-      if (this.fatal || this.#clock() >= deadline) return;
-      started++;
-      await task();
+      if (this.fatal || stop() || this.#clock() >= deadline) return;
+      if (await task() !== "skipped") started++;
     });
     return started;
   }
 };
+async function listAll(gh, path) {
+  const items = [];
+  for (let page = 1; page <= 30; page++) {
+    const r = await gh.rest("GET", `${path}&page=${page}`);
+    if (r.status !== 200) return { items, complete: false };
+    const list2 = r.data ?? [];
+    items.push(...list2);
+    if (list2.length < 100) return { items, complete: true };
+  }
+  return { items, complete: false };
+}
+async function threadedLines(gh, number, head, log) {
+  const marks = [LOVABLE_MARK, ASKED_MARK].map((mark) => `${mark} head=${head} `);
+  const ours = /* @__PURE__ */ new Set();
+  const reviews = await listAll(gh, gh.repoPath(`/pulls/${number}/reviews?per_page=100`));
+  for (const r of reviews.items) {
+    if (typeof r.id === "number" && marks.some((m) => (r.body ?? "").startsWith(m))) ours.add(r.id);
+  }
+  const lines = /* @__PURE__ */ new Set();
+  const comments = ours.size === 0 ? { items: [], complete: true } : await listAll(gh, gh.repoPath(`/pulls/${number}/comments?per_page=100`));
+  for (const c of comments.items) {
+    if (typeof c.pull_request_review_id === "number" && ours.has(c.pull_request_review_id) && c.path && typeof c.line === "number") lines.add(`${c.path}:${c.line}`);
+  }
+  if (!reviews.complete || !comments.complete) log("Lovable : fils d\xE9j\xE0 ouverts lus en partie (GitHub), une ligne d\xE9j\xE0 comment\xE9e peut en recevoir un second");
+  return lines;
+}
 var SEVERITY_LABEL = { high: "importante", medium: "moyenne", low: "mineure" };
 var COMMENT_MAX = 8e3;
 var ITEM_MAX = 1500;
 var LIST_MAX = 15e3;
+var FOLLOW_MAX = 6e4;
 var cut = (text, max) => text.length <= max ? text : `${text.slice(0, max - 1)}\u2026`;
 function fit(items, max) {
   const kept = [];
   let size = 0;
   for (const [i, item] of items.entries()) {
     if (size + item.length + 1 > max) {
-      kept.push(`- \u2026 et ${items.length - i} de plus, coup\xE9e(s) : GitHub limite la taille d\u2019une revue.`);
+      kept.push(`${LIST_CUT} ${items.length - i} de plus, coup\xE9e(s) : GitHub limite la taille d\u2019une revue.`);
       break;
     }
     kept.push(item);
@@ -661,12 +778,67 @@ function fit(items, max) {
   }
   return kept;
 }
+function spill(heading, items, max, rest) {
+  const kept = [];
+  let size = 0;
+  for (const [i, item] of items.entries()) {
+    if (size + item.length + 1 > max) {
+      kept.push(`- \u2026 et ${items.length - i} de plus, post\xE9es en commentaire \xE0 la suite de cette revue, si GitHub les accepte : il limite la taille d\u2019une revue.`);
+      rest.push({ heading, items: items.slice(i) });
+      break;
+    }
+    kept.push(item);
+    size += item.length + 1;
+  }
+  return kept;
+}
+function followUps(head, rest) {
+  const opening = (n) => "### Relecture Lovable, suite" + (n > 1 ? " (" + n + ")" : "") + "\nRemarques de la revue de `" + head.slice(0, 7) + "` ci-dessus que GitHub ne la laisse pas contenir.";
+  const comments = [];
+  let lines = [];
+  let size = 0;
+  for (const { heading, items } of rest) {
+    let started = false;
+    for (const raw of items) {
+      const item = raw.replace(/(`+)[\s\S]*?\1|(^|[^\w@/.-])@(?=[A-Za-z0-9])/g, (match, ticks, before) => ticks ? match : `${before}@\u200B`);
+      if (lines.length > 0 && size + item.length + 1 + (started ? 0 : heading.length + 2) > FOLLOW_MAX) {
+        comments.push(lines.join("\n"));
+        lines = [];
+        started = false;
+      }
+      if (lines.length === 0) {
+        lines = [opening(comments.length + 1)];
+        size = lines[0].length;
+      }
+      for (const l of started ? [item] : ["", heading, item]) {
+        lines.push(l);
+        size += l.length + 1;
+      }
+      started = true;
+    }
+  }
+  if (lines.length > 0) comments.push(lines.join("\n"));
+  return comments;
+}
+async function follow(gh, number, comments, log) {
+  for (const [i, body] of comments.entries()) {
+    try {
+      const res = await gh.rest("POST", gh.repoPath(`/issues/${number}/comments`), { body });
+      if (res.status !== 200 && res.status !== 201) throw new Error(`POST /issues/${number}/comments: ${res.status}`);
+    } catch (error) {
+      log(`Lovable : commentaire de suite ${i + 1}/${comments.length} refus\xE9 (${error instanceof Error ? error.message : String(error)}), les remarques qu\u2019il portait et les suivantes ne sont pas publi\xE9es`);
+      return i;
+    }
+  }
+  return comments.length;
+}
 function commentBody(f) {
   return cut(
     [
       `**${f.title}** \xB7 ${SEVERITY_LABEL[f.severity]}${f.verified ? "" : " \xB7 non v\xE9rifi\xE9e (temps ou relais \xE9puis\xE9 avant la v\xE9rification)"}`,
       "",
       f.explanation,
+      ...f.other ? ["", `**Autre c\xF4t\xE9** : \`${f.other.path}:${f.other.line}\``] : [],
       ...f.fix ? ["", `**Correctif propos\xE9** : ${f.fix}`] : [],
       "",
       `<sub>Relecture Lovable \xB7 ${f.by}${f.category ? ` \xB7 ${f.category}` : ""}</sub>`
@@ -675,82 +847,223 @@ function commentBody(f) {
   );
 }
 var listItem = (f) => cut(
-  `- \`${f.path}:${f.line}\` \u2014 **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? "" : ", non v\xE9rifi\xE9e"}). ${f.explanation}${f.fix ? ` *Correctif propos\xE9 :* ${f.fix}` : ""}`,
+  `- \`${f.path}:${f.line}\`${f.other ? ` (et \`${f.other.path}:${f.other.line}\`)` : ""} \u2014 **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? "" : ", non v\xE9rifi\xE9e"}). ${f.explanation}${f.fix ? ` *Correctif propos\xE9 :* ${f.fix}` : ""}`,
   ITEM_MAX
 );
 async function post(gh, number, head, threads, body) {
   const strict = threads.filter((t) => t.onAdded);
   const attempts = [threads, ...strict.length < threads.length ? [strict] : [], ...threads.length > 0 ? [[]] : []];
   for (const posted of attempts) {
+    const { text, rest } = body(threads.filter((t) => !posted.includes(t)));
     const res = await gh.rest("POST", gh.repoPath(`/pulls/${number}/reviews`), {
       commit_id: head,
       event: "COMMENT",
-      body: body(threads.filter((t) => !posted.includes(t))),
+      body: text,
       comments: posted.map((t) => ({ path: t.path, line: t.line, side: "RIGHT", body: commentBody(t) }))
     });
-    if (res.status === 200 || res.status === 201) return posted.length;
+    if (res.status === 200 || res.status === 201) return { threads: posted.length, rest };
     if (res.status !== 422) throw new Error(`POST /pulls/${number}/reviews: ${res.status}`);
   }
   throw new Error(`POST /pulls/${number}/reviews: 422`);
 }
+function placeOf(raw) {
+  const o = raw;
+  const line = Number(o?.other_line);
+  if (!o || typeof o.other_path !== "string" || !o.other_path.trim() || !Number.isInteger(line) || line < 1) return void 0;
+  return { path: o.other_path.trim().replace(/^\.?\//, ""), line };
+}
+function asNotes(raw, part, paths) {
+  if (!Array.isArray(raw)) return [];
+  const notes = [];
+  for (const item of raw) {
+    const f = item;
+    const line = Number(f?.line);
+    if (!f || typeof f.key !== "string" || typeof f.fact !== "string" || typeof f.path !== "string" || !Number.isInteger(line) || line < 1) continue;
+    const path = f.path.trim().replace(/^\.?\//, "");
+    const key = f.key.replace(/\s+/g, " ").trim();
+    const fact = f.fact.replace(/\s+/g, " ").trim();
+    if (!paths.has(path) || !key || !fact) continue;
+    notes.push({ part, key: cut(key, 120), path, line, fact: cut(fact, 240) });
+    if (notes.length === FACTS_PER_PART) break;
+  }
+  return notes;
+}
+function sheets(notes, max) {
+  const sorted = [...notes].sort((a, b) => comparePaths(a.key, b.key) || a.part - b.part || comparePaths(a.path, b.path) || a.line - b.line);
+  const subjects = [];
+  let subject = null;
+  for (const n of sorted) {
+    if (n.key.toLowerCase() !== subject) {
+      subjects.push([]);
+      subject = n.key.toLowerCase();
+    }
+    subjects.at(-1)?.push(`[part ${n.part}] ${n.key} \xB7 ${n.path}:${n.line} \u2014 ${n.fact}`);
+  }
+  const out = [];
+  let size = 0;
+  for (const lines of subjects) {
+    const whole = lines.reduce((n, l) => n + l.length + 1, 0);
+    if (out.length === 0 || size > 0 && size + whole > max) {
+      out.push([]);
+      size = 0;
+    }
+    for (const l of lines) {
+      if (size > 0 && size + l.length + 1 > max) {
+        out.push([]);
+        size = 0;
+      }
+      out.at(-1)?.push(l);
+      size += l.length + 1;
+    }
+  }
+  return out;
+}
 var seconds = (ms) => `${Math.round(ms / 1e3)} s`;
 async function reviewWithLovable(gh, relay, input2, opts = {}) {
   const clock = opts.clock ?? Date.now;
+  const sleep2 = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const log = opts.log ?? (() => void 0);
   const limits = { ...LIMITS, ...opts.limits };
   const t0 = clock();
+  const ceiling = t0 + limits.ceiling;
+  const searchEnd = ceiling - limits.reserve;
+  const budget = (from, calls, least, cap) => Math.min(cap, Math.max(t0 + least, from + Math.ceil(calls / limits.concurrency) * limits.call));
   const g = await gather(gh, input2.number, input2.head);
   if (!g) return { kind: "moved" };
-  const chunks = pack(g.units, limits.chunk);
+  const scope = input2.only ? new Set(input2.only) : null;
+  const after = input2.after;
+  const inScope = (path) => !scope || scope.has(path) || after !== void 0 && comparePaths(path, after) > 0;
+  const targets2 = g.reviewed.filter((r) => inScope(r.path));
+  const chunks = pack(g.units.filter((u) => inScope(u.path)), limits.chunk);
   const allFiles = g.reviewed.map((r) => r.path);
   const chunkTexts = chunks.map((units, i) => ({ part: `part ${i + 1} of ${chunks.length}`, allFiles, files: units }));
   const session = new Session(relay, clock, log, limits.concurrency);
-  log(`Lovable : ${g.reviewed.length} fichier(s) en ${chunks.length} lot(s), ${g.skipped.length} ignor\xE9(s)`);
+  const cross = !scope && g.reviewed.length > 1;
+  const compare = !scope && chunks.length > 1;
+  const notes = /* @__PURE__ */ new Map();
+  log(`Lovable : ${targets2.length} fichier(s) en ${chunks.length} lot(s), ${g.skipped.length} ignor\xE9(s)${scope ? " (suite : les fichiers non relus)" : ""}`);
   const candidates = [];
   let finders = 0;
   const read = /* @__PURE__ */ new Set();
-  const find = (spec, task, system, user, chunk) => async () => {
-    const a = await session.ask(spec, task, system, user, FINDINGS_SCHEMA, t0 + limits.find);
+  const deepRead = /* @__PURE__ */ new Set();
+  const find = (spec, task, system, user, chunk, deadline, schema = FINDINGS_SCHEMA) => async () => {
+    const a = await session.ask(spec, task, system, user, schema, deadline);
     const found = a?.value?.findings;
     if (!Array.isArray(found)) {
       if (a) log(`  ${task} : r\xE9ponse hors sch\xE9ma, compt\xE9e comme un \xE9chec`);
-      return;
+      return false;
     }
     finders++;
-    if (chunk !== null) read.add(chunk);
+    if (chunk !== null) {
+      read.add(chunk);
+      if (spec.id === DEEP.id) deepRead.add(chunk);
+      const facts2 = a?.value?.facts;
+      if (schema === FINDINGS_FACTS_SCHEMA && Array.isArray(facts2) && !notes.has(chunk)) notes.set(chunk, asNotes(facts2, chunk + 1, new Set(chunks[chunk]?.map((u) => u.path))));
+    }
     for (const raw of found) {
       const f = asFinding(raw);
-      if (f) candidates.push({ ...f, id: candidates.length + 1, by: spec.label });
+      const other = placeOf(raw);
+      const between2 = other && (other.path !== f?.path || other.line !== f?.line) ? { other } : {};
+      if (f) candidates.push({ ...f, id: candidates.length + 1, by: spec.label, ...between2 });
     }
+    return true;
   };
-  const searches = [];
-  chunkTexts.forEach((c, i) => {
-    const user = finderPrompt(g.text, c);
-    searches.push(find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, user, i), find(WIDE, `lot ${i + 1}`, FINDER_SYSTEM, user, i));
-    if (i === 0 && g.reviewed.length > 1) {
-      const per = Math.floor(limits.cross / g.reviewed.length);
-      const cutDiffs = g.reviewed.some((r) => r.ann.text.length > per);
-      const diffs = g.reviewed.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}
-[\u2026 cut]` : r.ann.text }));
-      searches.push(find(DEEP, "transversal", CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs), null));
+  let misses = 0;
+  const tries = chunkTexts.map(() => 0);
+  const cover = (c, i) => async () => {
+    if (read.has(i)) return "skipped";
+    tries[i] = (tries[i] ?? 0) + 1;
+    const user = finderPrompt(g.text, c, compare);
+    const schema = compare ? FINDINGS_FACTS_SCHEMA : FINDINGS_SCHEMA;
+    await find(WIDE, `lot ${i + 1}`, FINDER_SYSTEM, user, i, searchEnd, schema)();
+    if (!read.has(i)) await find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, user, i, searchEnd, schema)();
+    misses = read.has(i) ? 0 : misses + 1;
+  };
+  let passes = 0;
+  for (let pass = 1; pass <= limits.passes && chunks.length > 0; pass++) {
+    const before = read.size;
+    if (pass > 1) {
+      const wait = limits.pause * (pass - 1);
+      if (read.size === chunks.length || session.fatal || clock() + wait >= searchEnd) break;
+      log(`Lovable : ${chunks.length - read.size} lot(s) sans lecteur, nouvelle passe dans ${seconds(wait)}`);
+      await sleep2(wait);
+      session.fresh();
     }
+    passes = pass;
+    misses = 0;
+    const order = chunkTexts.map((c, i) => ({ c, i })).filter(({ i }) => !read.has(i));
+    order.sort((a, b) => (tries[a.i] ?? 0) - (tries[b.i] ?? 0));
+    await session.run(order.map(({ c, i }) => cover(c, i)), searchEnd, () => misses >= limits.sick);
+    if (pass > 1 && read.size === before) break;
+  }
+  const timeUp = clock() >= searchEnd;
+  const noted = [...notes.values()].flat();
+  const notedParts = new Set(noted.map((n) => n.part)).size;
+  const comparing = notedParts > 1 ? sheets(noted, limits.cross) : [];
+  if (comparing.length > 0) {
+    log(`Lovable : ${noted.length} note(s) de ${notedParts} lot(s) \xE0 comparer en ${comparing.length} appel(s), ${read.size - notes.size} lot(s) lu(s) sans fiche lisible`);
+  }
+  let compared = 0;
+  const depthBy = budget(clock(), (cross ? 1 : 0) + comparing.length + chunks.length - deepRead.size, limits.find, searchEnd);
+  const depth = [];
+  let crossCut = null;
+  let crossAnswered = false;
+  if (cross) {
+    const per = Math.floor(limits.cross / g.reviewed.length);
+    const cutDiffs = g.reviewed.some((r) => r.ann.text.length > per);
+    if (cutDiffs) {
+      const total = g.reviewed.reduce((n, r) => n + r.ann.text.length, 0);
+      const shown = g.reviewed.reduce((n, r) => n + Math.min(r.ann.text.length, per), 0);
+      crossCut = { percent: Math.max(1, Math.floor(100 * shown / total)), per };
+    }
+    const diffs = g.reviewed.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}
+[\u2026 cut]` : r.ann.text }));
+    const call = find(WHOLE, "transversal", CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs), null, depthBy);
+    depth.push(async () => {
+      crossAnswered = await call();
+    });
+  }
+  comparing.forEach((sheet, k) => {
+    const which = comparing.length > 1 ? `call ${k + 1} of ${comparing.length}` : "";
+    const call = find(WHOLE, `comparaison ${k + 1}/${comparing.length}`, COMPARE_SYSTEM, comparePrompt(g.text, sheet, which), null, depthBy, COMPARE_SCHEMA);
+    depth.push(async () => {
+      if (await call()) compared++;
+    });
   });
-  chunkTexts.forEach((c, i) => searches.push(find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i)));
-  const searched = await session.run(searches, t0 + limits.find);
+  chunkTexts.forEach(
+    (c, i) => depth.push(async () => {
+      if (deepRead.has(i)) return "skipped";
+      await find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, depthBy)();
+    })
+  );
+  chunkTexts.forEach((c, i) => depth.push(find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, depthBy)));
+  const searched = read.size > 0 ? await session.run(depth, depthBy) : 0;
   if (chunks.length > 0 && finders === 0) {
     const failure = session.fatal?.kind === "credits" ? "credits" : session.fatal?.kind === "token" ? "token" : "unavailable";
     return { kind: "failed", failure, threads: 0, line: `relecture Lovable impossible (${failure}) apr\xE8s ${session.tally.calls} appel(s), ${seconds(clock() - t0)}` };
   }
   const lines = chunks.map((units) => units.map((u) => ({ path: u.path, lines: unitLines(u) })));
-  const chunkOf = (c) => {
-    const exact = lines.findIndex((us) => us.some((u) => u.path === c.path && u.lines.has(c.line)));
-    return exact >= 0 ? exact : lines.findIndex((us) => us.some((u) => u.path === c.path));
+  const chunkOf = (p) => {
+    const exact = lines.findIndex((us) => us.some((u) => u.path === p.path && u.lines.has(p.line)));
+    return exact >= 0 ? exact : lines.findIndex((us) => us.some((u) => u.path === p.path));
   };
   const byChunk = /* @__PURE__ */ new Map();
+  const between = [];
   let strays = 0;
-  for (const c of candidates) {
-    const i = chunkOf(c);
+  for (const found of candidates) {
+    let c = found;
+    let i = chunkOf(c);
+    let j = c.other ? chunkOf(c.other) : -1;
+    if (i < 0 && c.other && j >= 0) {
+      c = { ...c, path: c.other.path, line: c.other.line, other: { path: found.path, line: found.line } };
+      [i, j] = [j, i];
+    }
+    if (c.other && j < 0) {
+      const { other: _, ...anchored } = c;
+      c = anchored;
+    }
     if (i < 0) strays++;
+    else if (j >= 0 && j !== i) between.push(c);
     else byChunk.set(i, [...byChunk.get(i) ?? [], c]);
   }
   const finals = [];
@@ -758,14 +1071,36 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   let rejected = 0;
   const batches = [];
   for (const [i, list2] of [...byChunk.entries()].sort((a, b) => a[0] - b[0])) {
-    const sorted = list2.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
-    for (let k = 0; k < sorted.length; k += limits.batch) batches.push({ chunk: i, list: sorted.slice(k, k + limits.batch), judged: false });
+    const sorted = list2.sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line);
+    for (let k = 0; k < sorted.length; k += limits.batch) {
+      batches.push({ text: chunkTexts[i], task: `v\xE9rif. lot ${i + 1}`, list: sorted.slice(k, k + limits.batch), judged: false });
+    }
   }
+  const unitAt = (p) => {
+    const units = chunks[chunkOf(p)] ?? [];
+    return units.find((u) => u.path === p.path && unitLines(u).has(p.line)) ?? units.find((u) => u.path === p.path);
+  };
+  const pairs = [];
+  for (const c of between.sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line)) {
+    const need = [unitAt(c), c.other && unitAt(c.other)].filter((u) => u !== void 0);
+    const last2 = pairs.at(-1);
+    const union = [.../* @__PURE__ */ new Set([...last2?.units ?? [], ...need])];
+    if (last2 && last2.list.length < limits.batch && union.reduce((n, u) => n + weight(u), 0) <= 2 * limits.chunk) {
+      last2.units = union;
+      last2.list.push(c);
+    } else pairs.push({ units: need, list: [c] });
+  }
+  for (const p of pairs) {
+    const files = [...p.units].sort((a, b) => comparePaths(a.path, b.path));
+    batches.push({ text: { part: "the two places each candidate puts side by side", allFiles, files }, task: "v\xE9rif. entre lots", list: p.list, judged: false });
+  }
+  const verifyBy = budget(clock(), 2 * batches.length, limits.verify, ceiling);
+  session.fresh();
   const verify = (b) => async () => {
-    const texts = b.list.map(({ by: _, ...c }) => c);
-    const user = verifierPrompt(g.text, chunkTexts[b.chunk], texts);
-    const deadline = t0 + limits.verify;
-    const task = `v\xE9rif. lot ${b.chunk + 1}`;
+    const texts = b.list.map(({ by: _, other, ...c }) => other ? { ...c, other: `${other.path}:${other.line}` } : c);
+    const user = verifierPrompt(g.text, b.text, texts);
+    const deadline = verifyBy;
+    const task = b.task;
     const listed = (spec) => session.ask(spec, task, VERIFIER_SYSTEM, user, VERDICTS_SCHEMA, deadline).then((a) => {
       const list3 = a?.value?.verdicts;
       return Array.isArray(list3) ? list3 : null;
@@ -778,15 +1113,17 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       const id = Number(v?.id);
       if (Number.isInteger(id)) verdicts.set(id, v);
     }
+    const shown = new Set(b.text.files.map((u) => u.path));
     for (const c of b.list) {
       const v = verdicts.get(c.id);
-      const f = v?.keep === true ? asFinding(v) : null;
-      if (f) finals.push({ ...f, by: c.by, verified: true });
+      const kept = v?.keep === true ? asFinding(v) : null;
+      const f = kept && !shown.has(kept.path) ? { ...kept, path: c.path, line: c.line } : kept;
+      if (f) finals.push({ ...f, by: c.by, verified: true, ...c.other ? { other: c.other } : {} });
       else if (v?.keep === false) rejected++;
       else unverified.push(c);
     }
   };
-  await session.run(batches.map(verify), t0 + limits.verify);
+  await session.run(batches.map(verify), verifyBy);
   for (const b of batches) if (!b.judged) unverified.push(...b.list);
   if (strays > 0) log(`  ${strays} candidate(s) sur un fichier hors du diff relu, \xE9cart\xE9e(s)`);
   const interrupted = session.fatal ? session.fatal.kind === "credits" ? "credits" : "token" : null;
@@ -794,9 +1131,11 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     return { kind: "failed", failure: interrupted, threads: 0, line: `relecture Lovable interrompue (${interrupted}), rien de trouv\xE9 avant, ${session.tally.calls} appel(s), ${seconds(clock() - t0)}` };
   }
   const ann = new Map(g.reviewed.map((r) => [r.path, r.ann]));
+  const threaded = scope ? await threadedLines(gh, input2.number, input2.head, log) : /* @__PURE__ */ new Set();
   const placed = /* @__PURE__ */ new Map();
   const inBody = [];
   const asFinal = ({ id: _, ...c }) => ({ ...c, verified: false });
+  opts.report?.({ kept: finals, unjudged: unverified.map(asFinal) });
   const unverifiedHigh = unverified.filter((c) => c.severity === "high").map(asFinal);
   for (const f of [...finals, ...unverifiedHigh].sort((a, b) => RANK[a.severity] - RANK[b.severity])) {
     const a = ann.get(f.path);
@@ -806,10 +1145,10 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       continue;
     }
     const key = `${f.path}:${at}`;
-    if (!placed.has(key)) placed.set(key, { ...f, line: at, onAdded: a.added.has(at) });
+    if (!placed.has(key) && !threaded.has(key)) placed.set(key, { ...f, line: at, onAdded: a.added.has(at) });
     else inBody.push(f);
   }
-  const threads = [...placed.values()].sort((a, b) => RANK[a.severity] - RANK[b.severity] || a.path.localeCompare(b.path) || a.line - b.line);
+  const threads = [...placed.values()].sort((a, b) => RANK[a.severity] - RANK[b.severity] || comparePaths(a.path, b.path) || a.line - b.line);
   inBody.push(...threads.splice(limits.threads));
   const notVerified = unverified.filter((c) => c.severity === "medium").map(asFinal);
   const unread = [...new Set(chunks.flatMap((units, i) => read.has(i) ? [] : units.map((u) => u.path)))];
@@ -819,35 +1158,47 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   const skipped = g.skipped.slice(0, 12).map((p) => `\`${p}\``).join(", ") + (g.skipped.length > 12 ? "\u2026" : "");
   const body = (refused) => {
     const offThread = [...refused, ...inBody];
-    return [
+    const rest2 = [];
+    const offHeading = "#### Hors fil (mineures, sans ligne du diff, sur une ligne d\xE9j\xE0 comment\xE9e, au-del\xE0 du plafond de fils, ou refus\xE9es par GitHub)";
+    const unverifiedHeading = "#### Non v\xE9rifi\xE9es (temps ou relais \xE9puis\xE9 avant la v\xE9rification, ou laiss\xE9es sans verdict par le v\xE9rificateur)";
+    const text = [
       ...interrupted ? [
         "### Relecture Lovable interrompue",
-        `${input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}` : `Copilot n\u2019a pas relu cette PR (${input2.why})`}, et le relais Lovable s\u2019est arr\xEAt\xE9 en cours de relecture (${interrupted === "credits" ? "cr\xE9dits Lovable \xE9puis\xE9s" : "jeton refus\xE9"}) : voici ce qu\u2019il avait trouv\xE9, pour information. Cette relecture ne compte pas comme la revue de la PR.`
+        `${input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}` : scope ? "Copilot n\u2019a pas relu cette PR" : `Copilot n\u2019a pas relu cette PR (${input2.why})`}, et le relais Lovable s\u2019est arr\xEAt\xE9 en cours de relecture (${interrupted === "credits" ? "cr\xE9dits Lovable \xE9puis\xE9s" : "jeton refus\xE9"}) : voici ce qu\u2019il avait trouv\xE9, pour information. Cette relecture ne compte pas comme la revue de la PR.`
       ] : [
         `${input2.askedBy ? ASKED_MARK : LOVABLE_MARK} head=${input2.head} -->`,
         "### Relecture Lovable",
-        input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}, faite par le relais Lovable, pay\xE9 en cr\xE9dits Lovable. Elle s\u2019ajoute \xE0 la revue de la PR, elle ne la remplace pas.` : `Copilot n\u2019a pas relu cette PR (${input2.why}) : la porte de fusion l\u2019a fait relire par le relais Lovable, pay\xE9 en cr\xE9dits Lovable.`
+        input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}, faite par le relais Lovable, pay\xE9 en cr\xE9dits Lovable. Elle s\u2019ajoute \xE0 la revue de la PR, elle ne la remplace pas.` : (
+          // An unasked continuation's reason is the service's own, in English: the review it continues gave Copilot's.
+          `Copilot n\u2019a pas relu cette PR${scope ? "" : ` (${input2.why})`} : la porte de fusion l\u2019a fait relire par le relais Lovable, pay\xE9 en cr\xE9dits Lovable.`
+        )
       ],
+      ...scope ? [
+        "",
+        `**Suite d\u2019une relecture pr\xE9c\xE9dente** : seuls les ${targets2.length} fichier(s) qu\u2019elle n\u2019avait pas relus${after !== void 0 ? " (et, sa liste coup\xE9e, tous ceux qui la suivaient)" : ""} sont lus ici ; ses remarques restent dans ses propres fils, et une ligne qu\u2019elle a d\xE9j\xE0 comment\xE9e n\u2019en re\xE7oit pas un second.${input2.askedBy ? "" : " La porte de fusion a pu compter la relecture de cette version avant cette suite : ces fils s\u2019ajoutent \xE0 la PR comme ceux de n\u2019importe qui, sans relancer la porte (`gh workflow run merge-gate.yml -f pr=<num\xE9ro>` la relance)."}`
+      ] : [],
       "",
-      g.reviewed.length === 0 ? `Rien \xE0 relire : ${g.skipped.length} fichier(s), aucun avec un diff \xE9crit \xE0 la main (verrous, build, binaires, fichiers supprim\xE9s, ou diff trop gros pour que GitHub le montre).` : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input2.head.slice(0, 7)}\` \xB7 ${finals.length} retenue(s) et ${rejected} \xE9cart\xE9e(s) \xE0 la v\xE9rification, ${unverified.length} non v\xE9rifi\xE9e(s), sur ${candidates.length} candidate(s).`,
+      targets2.length === 0 ? scope ? "Rien \xE0 relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR." : `Rien \xE0 relire : ${g.skipped.length} fichier(s), aucun avec un diff \xE9crit \xE0 la main (verrous, build, binaires, fichiers supprim\xE9s, ou diff trop gros pour que GitHub le montre).` : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input2.head.slice(0, 7)}\` \xB7 ${finals.length} retenue(s) et ${rejected} \xE9cart\xE9e(s) \xE0 la v\xE9rification, ${unverified.length} non v\xE9rifi\xE9e(s), sur ${candidates.length} candidate(s).`,
       ...unread.length > 0 ? [
         "",
-        interrupted ? "#### Non relus (relais arr\xEAt\xE9 avant leur lecture)" : input2.askedBy ? "#### Non relus (temps ou relais \xE9puis\xE9 avant leur lecture)" : "#### Non relus (temps ou relais \xE9puis\xE9 avant leur lecture ; la relecture compte quand m\xEAme comme la revue de la PR)",
-        ...fit(unread.map((p) => `- \`${p}\``), LIST_MAX)
+        // The items follow the heading with no blank line between: `unreadPaths` reads them back from here.
+        interrupted ? `${UNREAD_HEADING} (relais arr\xEAt\xE9 avant leur lecture)` : `${UNREAD_HEADING} (le relais n\u2019a pas pu les lire en ${passes} passe(s)${timeUp ? ", ou le temps de la recherche est \xE9puis\xE9" : ""} ; une suite de cette relecture relit seulement ceux-l\xE0 \u2014 l\u2019app \`lovable-reviewer\` la lance d\u2019elle-m\xEAme l\xE0 o\xF9 elle est install\xE9e, et on peut la demander : commentaire \`@lovable-reviewer\` ou \xE9tiquette \`${ASK_LABEL}\`${input2.askedBy ? "" : " ; la relecture compte quand m\xEAme comme la revue de la PR"})`,
+        ...fit(unread.map(unreadItem), LIST_MAX)
       ] : [],
-      ...offThread.length > 0 ? ["", "#### Hors fil (mineures, sans ligne du diff, sur une ligne d\xE9j\xE0 comment\xE9e, au-del\xE0 du plafond de fils, ou refus\xE9es par GitHub)", ...fit(offThread.map(listItem), LIST_MAX)] : [],
-      ...notVerified.length > 0 ? ["", "#### Non v\xE9rifi\xE9es (temps ou relais \xE9puis\xE9 avant la v\xE9rification, ou laiss\xE9es sans verdict par le v\xE9rificateur)", ...fit(notVerified.map(listItem), LIST_MAX)] : [],
+      ...offThread.length > 0 ? ["", offHeading, ...spill(offHeading, offThread.map(listItem), LIST_MAX, rest2)] : [],
+      ...notVerified.length > 0 ? ["", unverifiedHeading, ...spill(unverifiedHeading, notVerified.map(listItem), LIST_MAX, rest2)] : [],
       "",
       "<details><summary>Comment cette relecture a \xE9t\xE9 faite</summary>",
       "",
-      `- ${g.reviewed.length} fichier(s) relu(s) en ${chunks.length} lot(s), avec leur contenu entier quand il tient dans un appel${g.skipped.length > 0 ? ` ; ${g.skipped.length} ignor\xE9(s) : ${skipped}` : ""}.`,
-      `- Recherche : chaque lot par ${DEEP.label} et ${WIDE.label}, puis ${SECOND.label} tant que le temps le permet, et une passe transversale sur le diff entier \u2014 ${searched} recherche(s) lanc\xE9e(s) sur ${searches.length}.`,
-      `- V\xE9rification de chaque candidate contre le code par ${DEEP.label} (${WIDE.label} en secours).`,
+      `- ${targets2.length - unread.length} fichier(s) relu(s) sur ${targets2.length}, en ${chunks.length} lot(s), avec leur contenu entier quand il tient dans un appel${g.skipped.length > 0 ? ` ; ${g.skipped.length} ignor\xE9(s) : ${skipped}` : ""}.`,
+      `- Recherche : d\u2019abord chaque lot par ${WIDE.label} (${DEEP.label} s\u2019il \xE9choue), pour qu\u2019aucun fichier ne reste sans lecteur \u2014 ${read.size} lot(s) lu(s) sur ${chunks.length}, en ${passes} passe(s) ; puis ${DEEP.label} sur chaque lot${cross ? `, une passe transversale ${crossCut ? `sur le d\xE9but de chaque fichier seulement (${crossCut.percent} % du diff, ${crossCut.per} caract\xE8res au plus par fichier : sa taille est born\xE9e)` : "sur le diff entier"}${crossAnswered ? "" : " (rest\xE9e sans r\xE9ponse)"}` : ""}${comparing.length > 0 ? `, une comparaison entre lots de ce que chacun d\xE9finit, suppose ou promet (${noted.length} note(s) de ${notedParts} lot(s), ${compared} appel(s) r\xE9ussi(s) sur ${comparing.length})` : ""} et, tant que le temps le permet, ${SECOND.label} \u2014 ${searched} recherche(s) de plus faite(s) sur ${depth.length}${scope ? " ; une suite ne refait pas de passe transversale" : ""}.`,
+      `- V\xE9rification de chaque candidate contre le code par ${DEEP.label} (${WIDE.label} en secours)${pairs.length > 0 ? ", celles qui opposent deux lots avec le code des deux c\xF4t\xE9s" : ""}.`,
       `- ${tally.ok} appel(s) r\xE9ussi(s) sur ${tally.calls}${failures ? ` (\xE9checs : ${failures})` : ""} \xB7 ${tally.prompt} jetons lus, ${tally.completion} \xE9crits dont ${tally.reasoning} de raisonnement \xB7 ${seconds(clock() - t0)}.`,
       `- Mod\xE8les qui ont r\xE9pondu : ${answered || "aucun"}.`,
       "",
       "</details>"
     ].join("\n");
+    return { text, rest: rest2 };
   };
   const now = await gh.rest("GET", gh.repoPath(`/pulls/${input2.number}`));
   if (now.status !== 200 || now.data?.head?.sha !== input2.head) {
@@ -874,14 +1225,13 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     log(`Lovable : Copilot a relu ${ofHead ? "cette version" : "une version ant\xE9rieure"} de la PR pendant la relecture, rien n\u2019est post\xE9`);
     return { kind: "copilot", commit: ofHead ? input2.head : last };
   }
-  const posted = await post(gh, input2.number, input2.head, threads, body);
-  const facts = `${posted} fil(s), ${finals.length}/${candidates.length} candidate(s) retenue(s)${unread.length > 0 ? `, ${unread.length} fichier(s) non relu(s)` : ""}, ${tally.ok}/${tally.calls} appels, ${tally.prompt} \u2192 ${tally.completion} jetons, ${seconds(clock() - t0)}`;
+  const { threads: posted, rest } = await post(gh, input2.number, input2.head, threads, body);
+  const followed = followUps(input2.head, rest);
+  const sent = await follow(gh, input2.number, followed, log);
+  const facts = `${posted} fil(s)${followed.length > 0 ? `, ${sent}/${followed.length} commentaire(s) de suite` : ""}, ${finals.length}/${candidates.length} candidate(s) retenue(s)${unread.length > 0 ? `, ${unread.length} fichier(s) non relu(s)` : ""}, ${tally.ok}/${tally.calls} appels, ${tally.prompt} \u2192 ${tally.completion} jetons, ${seconds(clock() - t0)}`;
   if (interrupted) return { kind: "failed", failure: interrupted, threads: posted, line: `relecture Lovable interrompue (${interrupted}), post\xE9e pour information : ${facts}` };
-  return { kind: "reviewed", threads: posted, line: `relue par Lovable : ${facts}` };
+  return { kind: "reviewed", threads: posted, line: `relue par Lovable : ${facts}`, read: targets2.length - unread.length, unread: unread.length };
 }
-
-// src/reviewer.ts
-var RELAY_LABEL = "relay-review";
 
 // src/snapshot.ts
 var SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
@@ -1428,6 +1778,10 @@ async function targets(gh, eventName, event) {
 var input = (name) => (process.env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
 var list = (value) => value.split(/[\s,]+/).filter(Boolean);
 var isEffort = (value) => REVIEW_EFFORTS.includes(value);
+var ACTIONS_CEILING = (LOVABLE_RUN_MIN - 5) * 6e4;
+var ACTIONS_RESERVE = 5 * 6e4;
+var ACTIONS_MIN_SEARCH = (ACTIONS_CEILING - ACTIONS_RESERVE) / 2;
+var STARTED = Date.now();
 async function main() {
   const token = input("token");
   if (!token) {
@@ -1462,8 +1816,10 @@ async function main() {
   let failed = false;
   const relayTurn = { taken: false };
   for (const n of numbers) {
+    const ceiling = ACTIONS_CEILING - (Date.now() - STARTED);
+    if (relay && reviewerApp === "" && ceiling - ACTIONS_RESERVE < ACTIONS_MIN_SEARCH) relayTurn.taken = true;
     try {
-      console.log(await gatePullRequest(gh, n, cfg, runUrl, { relay, relayTurn, review: { log: (line) => console.log(line) } }));
+      console.log(await gatePullRequest(gh, n, cfg, runUrl, { relay, relayTurn, review: { log: (line) => console.log(line), limits: { ceiling, reserve: ACTIONS_RESERVE } } }));
     } catch (err) {
       failed = true;
       console.log(`::error title=merge-gate #${n}::${err instanceof Error ? err.message : String(err)}`);

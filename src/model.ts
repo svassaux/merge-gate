@@ -27,6 +27,60 @@ export const ASKED_MARK = '<!-- merge-gate:lovable-asked';
 export const APP_FAILED_MARK = '<!-- lovable-reviewer:failed';
 /** The failure note of an asked review: never APP_FAILED_MARK, which the gate reads as the stand-in's failure. */
 export const ASKED_FAILED_MARK = '<!-- lovable-reviewer:asked-failed';
+/** The heading of the list of files no model read, which `unreadPaths` finds a review's unread files by. */
+export const UNREAD_HEADING = '#### Non relus';
+
+/**
+ * The files a review of ours left unread, read back from its body: the list under UNREAD_HEADING, up to the
+ * first line that is not one of its items (a list cut for GitHub's size limit ends on such a line).
+ */
+export function unreadPaths(body: string): string[] {
+  return unreadList(body).paths;
+}
+
+/**
+ * The same list, and whether it was cut: the review lists its unread files in path order, so the files the
+ * cut left out all sort after the last one listed.
+ */
+export function unreadList(body: string): { paths: string[]; cut: boolean } {
+  const lines = body.split('\n');
+  const at = lines.findIndex((l) => l.startsWith(UNREAD_HEADING));
+  const paths: string[] = [];
+  for (const line of at < 0 ? [] : lines.slice(at + 1)) {
+    const item = /^- `(.+)`$/s.exec(line)?.[1] ?? quoted(line);
+    if (item === undefined) return { paths, cut: line.startsWith(`${LIST_CUT} `) };
+    paths.push(item);
+  }
+  return { paths, cut: false };
+}
+
+/** Git allows a line break in a path: written as it is, it would break its item in two. */
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+
+/**
+ * One item of the list under UNREAD_HEADING: the path between backticks, as it is; one holding a line break
+ * as a JSON string, its breaks escaped, which no path between backticks reads as.
+ */
+export function unreadItem(path: string): string {
+  if (!LINE_BREAK.test(path)) return `- \`${path}\``;
+  return `- ${JSON.stringify(path).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}`;
+}
+
+/** The path of an item `unreadItem` wrote as a JSON string, or undefined when the line is not one. */
+function quoted(line: string): string | undefined {
+  const json = /^- (".*")$/s.exec(line)?.[1];
+  if (json === undefined) return undefined;
+  try {
+    const path: unknown = JSON.parse(json);
+    return typeof path === 'string' ? path : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** How a list cut for GitHub's size limit ends: this, then how many items it left out. */
+export const LIST_CUT = '- … et';
+
 /** One repository variable per pull request waiting on Copilot; the scheduled sweep runs only while one exists. */
 export const AWAIT_PREFIX = 'MERGE_GATE_AWAIT_';
 

@@ -487,7 +487,7 @@ const OVERAGE = {
 };
 const EXHAUSTED = { quota_snapshots: { premium_interactions: { has_quota: false, remaining: 0 } } };
 const withRelay = (gh: FakeGitHub, relay: Relay) =>
-  gatePullRequest(gh, 77, { ...cfg, lovable: true }, RUN, { now: NOW, registerWaitS: 0, relay, review: { clock: () => 0 } });
+  gatePullRequest(gh, 77, { ...cfg, lovable: true }, RUN, { now: NOW, registerWaitS: 0, relay, review: { clock: () => 0, sleep: async () => undefined } });
 
 describe('the Lovable relay in Copilot’s place', () => {
   it('past Copilot’s included credits: holds the pull request, has the relay review it, and opens it on a clean review', async () => {
@@ -764,7 +764,7 @@ describe('the Lovable relay in Copilot’s place', () => {
   it('has the relay review one pull request a run: the next waits, held and awaited, for a later run', async () => {
     const relayTurn = { taken: false };
     const run = (gh: FakeGitHub, relay: Relay) =>
-      gatePullRequest(gh, 77, { ...cfg, lovable: true }, RUN, { now: NOW, registerWaitS: 0, relay, review: { clock: () => 0 }, relayTurn });
+      gatePullRequest(gh, 77, { ...cfg, lovable: true }, RUN, { now: NOW, registerWaitS: 0, relay, review: { clock: () => 0, sleep: async () => undefined }, relayTurn });
     const first = new FakeGitHub(unreviewed());
     first.quota = OVERAGE;
     await run(first, fakeRelay([]));

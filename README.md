@@ -160,22 +160,47 @@ asked about until 20 minutes of silence, even when the included quota is spent. 
   characters, one call each; a diff too long for one is split at its hunks, and a hunk at its lines. The diff carries
   the new file's line numbers, so a model cites the line a comment goes on instead of counting. The
   repository's `.github/copilot-instructions.md`, `AGENTS.md` and `CLAUDE.md` go with every call.
-- **Search.** Each chunk is read by two model families, GPT-6.1 terra at high effort and Gemini 4
-  argon at medium, then by GPT-6.1 sol while time remains; the whole diff once more for what only
-  shows across files (claims of the description, a change made on one path and not its twin). The
-  checklist is the workspace's `pr-reviewer` one, calibrated on 622 Copilot threads.
-- **Verification.** Every candidate is checked against the code of its chunk by GPT-6.1 terra
-  (Gemini in its place when it fails), which keeps it, rejects it or merges duplicates, and writes the
-  final comment. Only a verdict that says no rejects: an important candidate left unjudged — time ran
+- **Search.** Coverage first, then depth (2026-12-14: on a 41-chunk pull request the old order, two
+  families on a chunk before the next, ran out of its six minutes on the sixteenth and left the files of
+  the other twenty-five unread). Every chunk gets a first reader before any gets a second: Gemini 4 argon
+  at medium, GPT-6.2 astra at high effort in its place when that fails. With its findings, the first
+  reader of each chunk notes up to 12 facts of its part that another part must agree with (a name, key,
+  column, setting or route and how the part spells or fills it, a rule kept in two places, what it relies
+  on another file for, a promise its prose makes about code elsewhere). The first readers answer to no
+  clock but the review's ceiling (2026-12-21: on a 94-chunk pull request, nine fixed minutes read 18 of
+  170 files): a pass over the chunks stops early only when the relay fails on 6 chunks in a row, and the
+  chunks still unread get another pass after a pause (1, then 2 minutes; 3 passes at most), the ones no
+  pass reached first, while a pass reads something new; each pass starts every model at the top of its
+  effort ladder again, so a burst of timeouts in one pass cannot leave the next ones no effort to ask. The
+  search as a whole stops 15 minutes before the ceiling (5 in the gate's own job): that time is the
+  verification's. Then the depth, in a time sized to its calls (a
+  round of 90 s per three calls of the deep family, at least 10 minutes from the start): astra on each
+  chunk it has not read, the diff as a whole once for what only shows across files (claims of the
+  description, a change made on one path and not its twin) — 90,000 characters shared between the files,
+  so on a large pull request only the start of each file, which the review's body says with the share of
+  the diff it saw —, the parts compared (2026-12-21: on garmlink #279 that pass saw 7 % of the diff, and
+  no call put two parts side by side): astra reads every part's notes, sorted by what they are about and
+  in calls of 90,000 characters that break between two subjects, for one thing spelled, valued or
+  promised two ways in two parts — then, while that time remains, GPT-6.2 sol
+  on each chunk. A relay that read no chunk at all is asked nothing more. The checklist is the
+  workspace's `pr-reviewer` one, calibrated on 622 Copilot threads.
+- **Verification.** Every candidate is checked against the code of its chunk by GPT-6.2 astra, from its
+  top effort again (Gemini in its place when it fails), which keeps it, rejects it or merges duplicates, and writes the
+  final comment; a disagreement between two parts is checked against the code of its two sides, and its
+  thread names the other one (judged apart from its parts' other candidates, it may repeat one of them). Only a verdict that says no rejects: an important candidate left unjudged — time ran
   out, the relay failed, or the verifier passed over it or answered neither yes nor no — still gets its
   thread, said unverified; a medium one is listed in the body. A verification answered off its format
   goes to the other family, as a failed call does.
 - **Posting.** One `COMMENT` review: a thread per kept finding on the line it cites, or the nearest
   line of the diff; minor findings, findings without a line, a second finding on a line and those
-  past 25 threads go into its body, as do the files no model could read in time (the review still
-  counts as the pull request's). A review GitHub
+  past 25 threads go into its body, as do the files no model could read (the review still counts as the
+  pull request's, and the reviewer app continues it on those files: below). A review GitHub
   refuses (422) is posted again with its context-line threads, then all of them, moved into the
-  body; the body's lists are cut to stay under GitHub's size limit. The review starts with
+  body. The findings its body cannot hold under GitHub's size limit follow it, in comments of their
+  own (60,000 characters each, a mention in them defused outside code so that none asks the app for a
+  review or notifies anyone; a comment GitHub refuses stops the rest, said in the log and the review's
+  line); the list of
+  unread files is cut instead, and a continuation reads every file after its last. The review starts with
   `<!-- merge-gate:lovable-review head=… -->`, which is how the next run knows the pull request was
   reviewed — a review by the gate token's owner only, as anyone can post one on a public repository.
   A run that only watches another run's review never writes over its status, even when it fails: that
@@ -183,9 +208,15 @@ asked about until 20 minutes of silence, even when the included quota is spent. 
   Nothing is posted when the head moved during the review: the run of the new head reviews that one.
 
 The relay is Lovable's hosting behind Cloudflare: a call it has not answered in about 126 s never
-will (524). Hence many bounded calls, each one effort lower after a timeout, at most three at once;
-no search call starts after 6 minutes, no verification call after 12, and the job's timeout is 20
-minutes, so a run has the relay review one pull request at most; another one waits, held, for a
+will (524). Hence many bounded calls, each one effort lower after a timeout (two timeouts at one effort
+and the next calls of their kind start lower), the calls over the whole pull request — the cross-file
+pass, the comparison — from medium in a kind of their own (2026-12-21, garmlink #279: at high they timed
+out 4 times in 4, and their timeouts took high away from every chunk's deep read), at most three at once in a
+review, and at most two reviews at once in the reviewer app (the others wait their turn): six calls at
+the most, a moderate rate as Lovable's terms ask. The verification gets a round of 90 s per three
+batches from the end of the search, at least 12 minutes from the start. No call at all starts past the
+review's ceiling: 3 hours for the reviewer app, 15 minutes in the gate's own job (its search stops at 10), whose timeout is 20 minutes, so a run has the relay review one pull request at
+most; another one waits, held, for a
 later run ("relecture Lovable à venir"). Other runs know a review is in flight by the "Lovable relit"
 status the reviewing run writes before starting, younger than that timeout, and leave it as it is. In
 the usual case only: GitHub offers no atomic lock, so two runs that read the pull request in the same
@@ -220,10 +251,28 @@ the way Copilot is asked:
 The app puts 👀 on the comment that asked, then posts its review a few minutes later; a request that
 arrives while the app is busy with the same pull request waits for that work, and one whose head moved
 during the review reviews the new head. It reviews whatever Copilot did, a work draft included, **once
-per head**: asked again on a head it already reviewed (asked or standing in), it says so in a comment and
-spends nothing. Anyone else's request is ignored, without an answer. A request lives in the service's memory
+per head** — with its continuations: when the head's latest review of the app names files under « Non
+relus » (the relay failed on them, pass after pass, or the search's time ran out), asking again reads
+those, and every file after the last one listed when GitHub's size limit cut the list (it is in path
+order), in a review of its own mark that says so and skips the whole-diff pass the first one made. A file
+split across chunks is read whole again, so a line a review of the head already holds a thread on gets
+no second one: its finding goes to the body. An asked review that read some files and left others unread
+continues itself the same way two minutes later, up to four rounds in all, and stops when the head moves. Asked again on a head it read whole (asked or standing in), it says so in a comment and spends
+nothing. Anyone else's request is ignored, without an answer. A request lives in the service's memory
 until its review is posted: a restart in between (a deploy) loses it, and it is asked again by hand; one
 that cannot start (GitHub not answering, say) says so in a comment.
+
+The stand-in review is **continued by the app on its own**: when the latest review of the app on the head,
+standing in for Copilot, names files under « Non relus », the app's next look at the pull request (its
+sweep, every 5 minutes, or a webhook) reads those, the same way, in a review of the stand-in's mark — up
+to four reviews of the app on a head, never once Copilot reviewed, never on a pull request its author took
+back as a work draft (a draft the gate holds is continued), and not again in that process once a continuation
+of the head failed or threw, asked or not (an unasked one then posts no failure comment: the gate already
+counts the review). A review that waited for one of the two slots is decided again once it has it, on the
+pull request as it is then, and its GitHub token is renewed while it runs. The gate may
+have opened the pull request before a continuation is posted: its threads hold the pull request like
+anyone's, without waking the gate (`gh workflow run merge-gate.yml -f pr=<n>` does). The gate's own job,
+which stands in where the app is not installed, does not continue its review.
 
 An asked review **replaces nothing**. It carries its own mark, which the gate does not count: the gate
 still asks Copilot on the finalized pull request, and the app still stands in for Copilot when the rules
@@ -235,7 +284,10 @@ The app needs the **Pull request** and **Issue comment** webhook events, and the
 issues and metadata (read) permissions; the service's `REPOS` variable lists the repositories it serves.
 
 `scripts/lovable-review.ts` runs the review of any pull request by hand and prints the review instead
-of posting it.
+of posting it; `--unread` reads only the files the latest review of the app (or of the script, with the
+same token) on that head left unread, as a continuation does. The app's sweep decides pull request after
+pull request without waiting on a review in flight: a large pull request's review no longer holds the
+others back, each pull request still reviewed once at a time, two reviews at once at most.
 
 **Never on a repository that holds customers' data**: the relay sends the diff and the files to
 Lovable's AI gateway. Code alone may go — Melba's included, since 2026-11-19.
