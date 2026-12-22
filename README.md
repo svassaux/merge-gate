@@ -142,7 +142,7 @@ wake the gate each time the state changes:
 | a CI workflow finished | `workflow_run` of the CI workflows |
 | Copilot submitted its review, or never answers | the `*/5` sweep, which runs only while a `MERGE_GATE_AWAIT_<n>` repository variable exists; a watcher that sees the review can wake the gate at once with `gh workflow run merge-gate.yml -f pr=<n>` |
 | a deployment's commit status settled | the same sweep |
-| a thread resolved without a push | **nothing**: GitHub has no workflow event for it. Run `gh workflow run merge-gate.yml -f pr=<n>`, or click *Ready for review* |
+| a thread resolved without a push | GitHub has no workflow event for it: the reviewer app ([The Lovable review](#the-lovable-review)) receives the webhook and, once no thread is open on a pull request the gate holds, dispatches `merge-gate.yml` on it (`src/wake.ts`; duplicate dispatches of one pull request run one at a time, each reading its state afresh). On a repository the app does not serve: `gh workflow run merge-gate.yml -f pr=<n>`, or click *Ready for review* |
 
 Nothing Copilot does wakes the gate. A run started by its `pull_request_review` event, or by the
 `workflow_run` of its dynamic `Copilot` workflow, waits for an approval and never executes
@@ -294,8 +294,12 @@ above say so. Its threads hold the pull request like anyone's — but nothing wa
 posted, so on a pull request the gate already opened, the status stays as it was until the next CI run or
 dispatch. A failed asked review says so in its own comment, which the gate does not read either.
 
-The app needs the **Pull request** and **Issue comment** webhook events, and the pull requests (write),
-issues and metadata (read) permissions; the service's `REPOS` variable lists the repositories it serves.
+The app needs the **Pull request**, **Issue comment** and **Pull request review thread** webhook events,
+and the pull requests (write), actions (write: it dispatches the gate when the last thread of a pull request
+the gate holds is resolved without a push), issues and metadata (read) permissions; the service's `REPOS`
+variable lists the repositories it serves. A permission added to the app reaches an existing installation
+only once its owner approves it: until then the app cannot dispatch the gate there, and a last thread
+resolved before that approval stays without a run — `gh workflow run merge-gate.yml -f pr=<n>` wakes it.
 
 `scripts/lovable-review.ts` runs the review of any pull request by hand and prints the review instead
 of posting it; `--unread` reads only the files the latest review of the app (or of the script, with the

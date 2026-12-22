@@ -1,0 +1,118 @@
+import { HttpError, sleep, type Api } from './github.ts';
+import { LABEL } from './model.ts';
+
+type Wake = { owner: string; repo: string; number: number; branch: string };
+
+function object(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function text(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** Only a held, open pull request needs the gate woken after a resolution. */
+export function resolvedThreadWake(event: string, payload: unknown): Wake | null {
+  if (event !== 'pull_request_review_thread') return null;
+  const data = object(payload);
+  if (data?.['action'] !== 'resolved') return null;
+  const pr = object(data['pull_request']);
+  if (pr?.['state'] !== 'open') return null;
+  const labels = pr['labels'];
+  if (!Array.isArray(labels) || !labels.some((label: unknown) => object(label)?.['name'] === LABEL)) return null;
+  const repository = object(data['repository']);
+  const owner = object(repository?.['owner'])?.['login'];
+  const repo = repository?.['name'];
+  const branch = repository?.['default_branch'];
+  const number = pr['number'];
+  if (!text(owner) || !text(repo) || !text(branch) || typeof number !== 'number' || !Number.isInteger(number) || number <= 0) return null;
+  return { owner, repo, number, branch };
+}
+
+const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
+  repository(owner:$owner,name:$name){
+    pullRequest(number:$number){
+      state
+      labels(first:100){nodes{name}}
+      reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved}}
+    }
+  }
+}`;
+
+interface Threads {
+  nodes: ({ isResolved: boolean } | null)[];
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+}
+
+type ThreadsResponse = {
+  repository: {
+    pullRequest: {
+      state: string;
+      labels: { nodes: ({ name: string } | null)[] };
+      reviewThreads: Threads;
+    };
+  };
+};
+
+/** Actions has no resolution event: recheck the held, open PR and all threads; gate concurrency absorbs duplicates. */
+export async function wakeGate(
+  gh: Api, wake: Wake, log: (message: string) => void, retryDelayMs = 5_000,
+): Promise<'dispatched' | 'threads-open' | 'skipped' | 'failed'> {
+  try {
+    const vars = { owner: wake.owner, name: wake.repo, number: wake.number };
+    let after: string | null = null;
+    for (;;) {
+      let data: ThreadsResponse;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          data = await gh.graphql<ThreadsResponse>(THREADS_QUERY, { ...vars, after });
+          break;
+        } catch (error) {
+          if (attempt === 1 || (error instanceof HttpError && !error.transient)) throw error;
+          await sleep(retryDelayMs);
+        }
+      }
+      const pr = data.repository.pullRequest;
+      if (pr.state !== 'OPEN') {
+        log(`gate wake: skipped: pull request is ${pr.state}`);
+        return 'skipped';
+      }
+      if (!pr.labels.nodes.some((label) => label?.name === LABEL)) {
+        log(`gate wake: skipped: pull request no longer carries ${LABEL}`);
+        return 'skipped';
+      }
+      const threads = pr.reviewThreads;
+      if (threads.nodes.some((thread) => thread === null)) throw new Error('review threads: null node');
+      if (threads.nodes.some((thread) => thread !== null && !thread.isResolved)) {
+        log('gate wake: threads-open (unresolved thread present)');
+        return 'threads-open';
+      }
+      const page = threads.pageInfo;
+      if (!page.hasNextPage) break;
+      // An incomplete read must not be mistaken for no open threads.
+      if (!page.endCursor || page.endCursor === after) throw new Error('review threads: missing or repeated cursor');
+      after = page.endCursor;
+    }
+    const path = gh.repoPath('/actions/workflows/merge-gate.yml/dispatches');
+    for (let attempt = 0; ; attempt++) {
+      let status: number;
+      try {
+        const response = await gh.rest('POST', path, { ref: wake.branch, inputs: { pr: String(wake.number) } });
+        status = response.status;
+      } catch (error) {
+        if (attempt === 1) throw error;
+        await sleep(retryDelayMs);
+        continue;
+      }
+      if (status === 204) {
+        log('gate wake: dispatched');
+        return 'dispatched';
+      }
+      if (status < 500 || status >= 600 || attempt === 1) throw new Error(`POST ${path}: ${status}`);
+      await sleep(retryDelayMs);
+    }
+  } catch (error) {
+    log(`gate wake: failed: ${error instanceof Error ? error.message : String(error)}`);
+    return 'failed';
+  }
+}
