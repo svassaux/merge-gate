@@ -29,6 +29,7 @@ import {
   type PullRef,
 } from './reviewer.ts';
 import { readQuota } from './snapshot.ts';
+import { resolvedThreadWake, wakeGate } from './wake.ts';
 
 function required(name: string): string {
   const value = process.env[name];
@@ -68,6 +69,7 @@ const requestedSilenceMin = setting('REQUESTED_SILENCE_MIN', 20, 0);
 const trustedRelayAuthors = (process.env['TRUSTED_RELAY_AUTHORS'] ?? 'svassaux').split(',').map((login) => login.trim()).filter(Boolean);
 const quotaToken = process.env['COPILOT_QUOTA_TOKEN'];
 const inFlight = new Set<string>();
+const pendingWakes = new Set<Promise<void>>();
 // A person's request (already checked: they can write) that arrived while the same pull request was in
 // flight — a sweep reading it, say — or whose head moved during its review, or a continuation due meanwhile:
 // run once that work ends. One per pull request: two requests of one head are one review, and a continuation
@@ -428,6 +430,32 @@ function equalSecret(actual: string, expected: string): boolean {
 
 async function handleWebhook(raw: Buffer, event: string): Promise<void> {
   try {
+    if (event === 'pull_request_review_thread') {
+      const payload: unknown = JSON.parse(raw.toString('utf8'));
+      const wake = resolvedThreadWake(event, payload);
+      if (!wake || !allowed(wake.owner, wake.repo)) return;
+      const key = `${wake.owner}/${wake.repo}#${wake.number}`;
+      let token: string;
+      try {
+        token = await auth.installationToken(wake.owner, wake.repo);
+      } catch (error) {
+        if (error instanceof HttpError && !error.transient) {
+          logLine(key, `wake token failed: ${errorText(error)}`);
+          return;
+        }
+        logLine(key, `wake token error: ${errorText(error)}; retrying in 5 s`);
+        await new Promise<void>((resolve) => setTimeout(resolve, 5_000));
+        try {
+          token = await auth.installationToken(wake.owner, wake.repo);
+        } catch (error) {
+          logLine(key, `wake token failed: ${errorText(error)}`);
+          return;
+        }
+      }
+      const gh = new GitHub(token, wake.owner, wake.repo);
+      await wakeGate(gh, wake, (message) => logLine(key, message));
+      return;
+    }
     if (event !== 'pull_request' && event !== 'issue_comment') return;
     const payload = JSON.parse(raw.toString('utf8')) as WebhookPayload;
     const handed = handedOver(event, payload);
@@ -481,6 +509,7 @@ const server = createServer((req, res) => {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/webhook') {
+      const event = String(req.headers['x-github-event'] ?? '');
       // The body is buffered before its signature can be checked: cap it so an unsigned flood cannot exhaust memory (GitHub caps payloads at 25 MB; a pull request event is far smaller).
       const chunks: Buffer[] = [];
       let size = 0;
@@ -500,9 +529,19 @@ const server = createServer((req, res) => {
         res.writeHead(401).end('unauthorized');
         return;
       }
-      const event = String(req.headers['x-github-event'] ?? '');
       res.writeHead(event === 'ping' ? 200 : 202).end(event === 'ping' ? 'ok' : 'accepted');
-      setImmediate(() => { void handleWebhook(raw, event); });
+      if (event === 'pull_request_review_thread') {
+        // Track before the deferred handler starts: shutdown waits for an accepted wake, up to its 10 s bound.
+        const pending = new Promise<void>((resolve) => {
+          setImmediate(() => { resolve(handleWebhook(raw, event)); });
+        });
+        pendingWakes.add(pending);
+        try {
+          await pending;
+        } finally {
+          pendingWakes.delete(pending);
+        }
+      } else setImmediate(() => { void handleWebhook(raw, event); });
       return;
     }
     res.writeHead(404).end('not found');
@@ -524,8 +563,10 @@ process.once('SIGTERM', () => {
   stopping = true;
   clearTimeout(firstSweep);
   clearInterval(sweepTimer);
-  server.close(() => process.exit(0));
-  // Bound shutdown if an incoming connection never finishes sending its body.
+  server.close(() => {
+    void Promise.allSettled([...pendingWakes]).then(() => process.exit(0));
+  });
+  // Bound shutdown if an incoming connection or a pending wake never finishes.
   setTimeout(() => {
     server.closeAllConnections();
     process.exit(0);
