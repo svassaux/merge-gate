@@ -114,6 +114,10 @@ class FakeGitHub implements Api {
       this.labelBodies.push(body);
       const labels = (body as { labels: string[] }).labels;
       for (const name of labels) this.pr.labels.nodes.push({ name });
+    } else if (short === `DELETE /issues/${this.pr.number}/labels/relay-review`) {
+      const had = this.pr.labels.nodes.some((label) => label?.name === 'relay-review');
+      this.pr.labels.nodes = this.pr.labels.nodes.filter((label) => label?.name !== 'relay-review');
+      if (!had) return { status: 404, data: null as T };
     } else if (short === `DELETE /issues/${this.pr.number}/labels/${LABEL}`) {
       this.pr.labels.nodes = this.pr.labels.nodes.filter((label) => label?.name !== LABEL);
     } else if (short === `POST /statuses/${HEAD}`) {
@@ -181,6 +185,9 @@ describe('reviewer app', () => {
     assert.ok(gh.calls.includes('GET /copilot_internal/user'));
     assert.ok(gh.calls.includes(`POST /issues/${gh.pr.number}/labels`));
     assert.deepEqual(gh.labelBodies, [{ labels: ['relay-review'] }]);
+    const off = gh.calls.indexOf(`DELETE /issues/${gh.pr.number}/labels/relay-review`);
+    assert.ok(off >= 0 && off < gh.calls.indexOf(`POST /issues/${gh.pr.number}/labels`), 'off before on: every hand-over is a webhook');
+    assert.ok(!line.includes('en échec'), 'a label not there to take off is no failure');
     assert.equal(gh.calls.includes('markPullRequestReadyForReview'), false);
     assert.equal(gh.pr.isDraft, true);
     assert.ok(gh.pr.labels.nodes.some((label) => label?.name === LABEL));
@@ -202,6 +209,36 @@ describe('reviewer app', () => {
     assert.equal(gh.statusDescriptions.length, 1);
     assert.match(gh.statusDescriptions[0]!, /ni par Lovable/);
     assert.equal(line.includes('relecture confiée'), false);
+  });
+
+  it('hands a later version to the app too: its review of an earlier head is not this one’s', async () => {
+    const pr = withReview();
+    pr.gateReviews!.nodes[0]!.commit = { oid: 'b'.repeat(40) };
+    // Left by the earlier version's hand-over: taken off first, so that adding it again is an event naming this head.
+    pr.labels.nodes.push({ name: 'relay-review' });
+    const gh = new FakeGitHub(pr);
+    const line = await gatePullRequest(gh, gh.pr.number, appCfg, '', { now: NOW, registerWaitS: 0 });
+
+    const removed = gh.calls.indexOf(`DELETE /issues/${gh.pr.number}/labels/relay-review`);
+    assert.ok(removed >= 0 && removed < gh.calls.indexOf(`POST /issues/${gh.pr.number}/labels`), 'taken off before it is added');
+    assert.ok(gh.pr.labels.nodes.some((label) => label?.name === 'relay-review'));
+    assert.deepEqual(gh.labelBodies, [{ labels: ['relay-review'] }]);
+    assert.equal(gh.pr.isDraft, true);
+    assert.equal(gh.calls.includes('addComment'), false, 'no note: the review is coming');
+    assert.ok(line.endsWith('relecture confiée à lovable-reviewer'));
+  });
+
+  it('opens a later version the app failed on in success, with a note naming both reasons, no label', async () => {
+    const pr = withFailure();
+    pr.gateReviews = { nodes: [{ author: { __typename: 'Bot', login: APP }, body: `${LOVABLE_MARK} -->\nReviewed.`, submittedAt: ago(30), commit: { oid: 'b'.repeat(40) } }] };
+    const gh = new FakeGitHub(pr);
+    await gatePullRequest(gh, gh.pr.number, appCfg, '', { now: NOW, registerWaitS: 0 });
+
+    assert.deepEqual(gh.labelBodies, []);
+    assert.equal(gh.pr.isDraft, false);
+    assert.deepEqual(gh.statuses, ['success']);
+    assert.match(gh.statusDescriptions[0]!, /relue sur une version précédente, celle-ci ni par Copilot ni par Lovable/);
+    assert.ok(gh.calls.includes('addComment'));
   });
 
   it('opens a PR already reviewed by the app, without posting a label', async () => {

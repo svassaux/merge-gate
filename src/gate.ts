@@ -78,13 +78,19 @@ async function requestCopilot(gh: Api, s: Snapshot, effort: ReviewEffort, waitS:
 export function noteBody(head: string, reason: Unreviewed, quota: Quota | null, lovable: LovableFailure | null = null, later = false): string {
   const reset = (reason === 'quota' || reason === 'overage') && quota?.resetAt ? ` (remise à zéro le ${quota.resetAt.slice(0, 10)})` : '';
   if (later) {
+    // `lovable=` says the relay failed on this head too, read back by the next run: it does not try again.
     return [
-      `${NOTE_MARK} head=${head} reason=${reason} later=1 -->`,
+      `${NOTE_MARK} head=${head} reason=${reason}${lovable ? ` lovable=${lovable}` : ''} later=1 -->`,
       `**Pas de revue Copilot sur \`${head.slice(0, 7)}\`** : ${REASONS[reason]}${reset}.`,
+      ...(lovable ? ['', `**Ni de relecture Lovable** : ${LOVABLE_REASONS[lovable]}.`] : []),
       '',
-      'Une version précédente de cette PR a été relue : celle-ci ne bloque pas la PR, merge-gate passe en succès dès que la CI est verte et qu’aucun fil n’est ouvert. Le relais Lovable ne relit que la première version d’une PR.',
+      lovable
+        ? 'Le relais Lovable relit chaque version que Copilot ne peut pas relire ; il n’a pas pu relire celle-ci. Une version précédente de cette PR a été relue : celle-ci ne bloque pas la PR, merge-gate passe en succès dès que la CI est verte et qu’aucun fil n’est ouvert.'
+        : 'Une version précédente de cette PR a été relue : celle-ci ne bloque pas la PR, merge-gate passe en succès dès que la CI est verte et qu’aucun fil n’est ouvert. Aucun relais Lovable n’est branché sur ce dépôt pour la relire à la place de Copilot.',
       '',
-      'Un nouveau commit relance la demande de revue, sauf quand une demande Copilot reste en file sans réponse.',
+      lovable
+        ? 'Un nouveau commit relance la tentative de revue, sauf quand une demande Copilot reste en file sans réponse : seul le relais Lovable retente alors.'
+        : 'Un nouveau commit relance la demande de revue, sauf quand une demande Copilot reste en file sans réponse.',
     ].join('\n');
   }
   return [
@@ -149,7 +155,7 @@ export interface Options {
   now?: Date;
   /** How long a request gets to reach Copilot's queue. */
   registerWaitS?: number;
-  /** The Lovable relay, when the caller handed over its secrets: it gives a pull request the first review Copilot cannot. */
+  /** The Lovable relay, when the caller handed over its secrets: it reviews each version of a pull request Copilot cannot. */
   relay?: Relay;
   /** Passed to the relay's review: its clock, its log of each call, its limits. */
   review?: ReviewOptions;
@@ -161,9 +167,11 @@ export interface Options {
 }
 
 /**
- * Read the pull request, decide, act. Returns the line the run logs. Where Copilot cannot give a pull
- * request its first review and the relay can, the run holds the pull request, has the relay review it — minutes, not seconds — and
- * decides again on what that review left: its threads, or the relay's failure.
+ * Read the pull request, decide, act. Returns the line the run logs. Where Copilot cannot review the head —
+ * the pull request's first version or a later one — and the relay can, the run holds the pull request and has
+ * the relay review it. Run in this job (`opts.relay`), the relay takes minutes, not seconds, and the run decides
+ * again on what that review left: its threads, or the relay's failure. Handed to the reviewer app, the run ends
+ * at the hand-over, and a later run decides on the app's review or failure.
  */
 export async function gatePullRequest(gh: Api, number: number, cfg: Config, runUrl: string, opts: Options = {}): Promise<string> {
   let s = await readSnapshot(gh, number, cfg.reviewerApp);
@@ -184,7 +192,8 @@ export async function gatePullRequest(gh: Api, number: number, cfg: Config, runU
       return p;
     }
     requested = failure === null ? ` · Copilot demandé (${cfg.copilotEffort})` : ` · demande ${failure.detail}`;
-    return failure === null ? p : decide(snapshot, ci, withoutReview(snapshot, failure.reason, null), quota, lovable, relayFree);
+    const failed = snapshot.note?.head === snapshot.head ? snapshot.note.lovable : null;
+    return failure === null ? p : decide(snapshot, ci, withoutReview(snapshot, failure.reason, failed), quota, lovable, relayFree);
   };
   plan = await ask(s, plan);
   let reviewed = '';
@@ -201,10 +210,14 @@ export async function gatePullRequest(gh: Api, number: number, cfg: Config, runU
       await apply(gh, s, plan, quota, runUrl, true);
       let labelFailure = '';
       try {
+        // Off then on: adding a label already there sends no webhook, and the app reviews only the head a
+        // hand-over's webhook names, never a label left from an earlier version.
+        const off = await gh.rest('DELETE', gh.repoPath(`/issues/${number}/labels/${encodeURIComponent(RELAY_LABEL)}`));
+        if (off.status >= 300 && off.status !== 404) labelFailure = ` · retrait du label ${RELAY_LABEL} en échec : GitHub ${off.status}`;
         const res = await gh.rest('POST', gh.repoPath(`/issues/${number}/labels`), { labels: [RELAY_LABEL] });
         if (res.status >= 400) throw new Error(`GitHub : ${res.status}`);
       } catch (err) {
-        labelFailure = ` · label ${RELAY_LABEL} en échec : ${err instanceof Error ? err.message : String(err)}`;
+        labelFailure += ` · label ${RELAY_LABEL} en échec : ${err instanceof Error ? err.message : String(err)}`;
       }
       const facts = `CI ${ci.state} · ${s.unresolvedThreads} fil(s) · revue ${review.kind}${quota ? ` · quota ${quota.remaining ?? '?'}${quota.overageRemaining === null ? '' : ` (overage ${quota.overageRemaining})`}` : ''}`;
       return `#${number} ${s.head.slice(0, 7)} — ${facts}${requested} → ${plan.kind}${plan.status ? ` : ${plan.status.description}` : ''}${labelFailure} · relecture confiée à ${cfg.reviewerApp}`;
@@ -237,22 +250,18 @@ export async function gatePullRequest(gh: Api, number: number, cfg: Config, runU
     if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} —${reviewed} · la tête a bougé depuis : son run décidera`;
     ci = ciVerdict(fresh.checks, cfg);
     if (outcome.kind === 'copilot') {
-      // A review of this head stands: decide on it now, not at the next sweep, counted even when GraphQL does
-      // not list it yet (REST named its commit), the threads and CI not bypassed. A review of an earlier head
-      // makes this a later version, left to Copilot: without the run's own relay lock, it is asked at once, on
-      // a quota read again — minutes went by.
-      const head = s.head;
-      const seen = { commit: outcome.commit, submittedAt: now.toISOString(), comments: 0 };
-      if (fresh.copilotReviews.some((r) => r.commit === head)) s = fresh;
-      else if (outcome.commit === head) s = { ...fresh, copilotReviews: [...fresh.copilotReviews, seen] };
-      else s = { ...fresh, gateStatus: null, copilotReviews: fresh.copilotReviews.length > 0 ? fresh.copilotReviews : [seen] };
-      const current = reviewState(s, cfg, now);
-      if (wantsRequest(s, ci, current)) quota = await readQuota(gh);
-      plan = await ask(s, decide(s, ci, current, quota, lovable));
+      // Copilot reviewed this very head during the relay's review (one of an earlier head leaves the relay
+      // posting its own): decide on it now, not at the next sweep, counted even when GraphQL does not list it
+      // yet (REST named its commit), the threads and CI not bypassed.
+      const head = fresh.head;
+      const seen = { commit: head, submittedAt: now.toISOString(), comments: 0 };
+      s = fresh.copilotReviews.some((r) => r.commit === head) ? fresh : { ...fresh, copilotReviews: [...fresh.copilotReviews, seen] };
+      plan = decide(s, ci, reviewState(s, cfg, now), quota, lovable);
     } else if (outcome.kind === 'reviewed') {
       s = {
         ...fresh,
-        lovableReview: fresh.lovableReview ?? { commit: s.head, submittedAt: now.toISOString() },
+        // Counted even when GraphQL does not list it yet; an earlier version's review is not this head's.
+        lovableReview: fresh.lovableReview?.commit === fresh.head ? fresh.lovableReview : { commit: fresh.head, submittedAt: now.toISOString() },
         unresolvedThreads: Math.max(fresh.unresolvedThreads, outcome.threads),
       };
       plan = decide(s, ci, reviewState(s, cfg, now), quota, lovable);

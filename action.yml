@@ -21,7 +21,7 @@ inputs:
     required: false
     default: 'lovable-reviewer'
   lovable-relay-url:
-    description: The Lovable relay's address (the LOVABLE_RELAY_URL secret). With the token, the relay gives a pull request the first review Copilot cannot, and Copilot's paid overage is left alone. Never on a repository whose code must not leave it.
+    description: The Lovable relay's address (the LOVABLE_RELAY_URL secret). With the token, the relay reviews each pushed version Copilot cannot, and Copilot's paid overage is left alone. Never on a repository whose code must not leave it.
     default: ''
   lovable-relay-token:
     description: The relay's token for this caller (the LOVABLE_RELAY_TOKEN secret).

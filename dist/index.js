@@ -1083,11 +1083,11 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   const pairs = [];
   for (const c of between.sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line)) {
     const need = [unitAt(c), c.other && unitAt(c.other)].filter((u) => u !== void 0);
-    const last2 = pairs.at(-1);
-    const union = [.../* @__PURE__ */ new Set([...last2?.units ?? [], ...need])];
-    if (last2 && last2.list.length < limits.batch && union.reduce((n, u) => n + weight(u), 0) <= 2 * limits.chunk) {
-      last2.units = union;
-      last2.list.push(c);
+    const last = pairs.at(-1);
+    const union = [.../* @__PURE__ */ new Set([...last?.units ?? [], ...need])];
+    if (last && last.list.length < limits.batch && union.reduce((n, u) => n + weight(u), 0) <= 2 * limits.chunk) {
+      last.units = union;
+      last.list.push(c);
     } else pairs.push({ units: need, list: [c] });
   }
   for (const p of pairs) {
@@ -1164,13 +1164,13 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     const text = [
       ...interrupted ? [
         "### Relecture Lovable interrompue",
-        `${input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}` : scope ? "Copilot n\u2019a pas relu cette PR" : `Copilot n\u2019a pas relu cette PR (${input2.why})`}, et le relais Lovable s\u2019est arr\xEAt\xE9 en cours de relecture (${interrupted === "credits" ? "cr\xE9dits Lovable \xE9puis\xE9s" : "jeton refus\xE9"}) : voici ce qu\u2019il avait trouv\xE9, pour information. Cette relecture ne compte pas comme la revue de la PR.`
+        `${input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}` : scope ? "Copilot n\u2019a pas relu cette version de la PR" : `Copilot n\u2019a pas relu cette version de la PR (${input2.why})`}, et le relais Lovable s\u2019est arr\xEAt\xE9 en cours de relecture (${interrupted === "credits" ? "cr\xE9dits Lovable \xE9puis\xE9s" : "jeton refus\xE9"}) : voici ce qu\u2019il avait trouv\xE9, pour information. Cette relecture ne compte pas comme la revue de cette version.`
       ] : [
         `${input2.askedBy ? ASKED_MARK : LOVABLE_MARK} head=${input2.head} -->`,
         "### Relecture Lovable",
         input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}, faite par le relais Lovable, pay\xE9 en cr\xE9dits Lovable. Elle s\u2019ajoute \xE0 la revue de la PR, elle ne la remplace pas.` : (
           // An unasked continuation's reason is the service's own, in English: the review it continues gave Copilot's.
-          `Copilot n\u2019a pas relu cette PR${scope ? "" : ` (${input2.why})`} : la porte de fusion l\u2019a fait relire par le relais Lovable, pay\xE9 en cr\xE9dits Lovable.`
+          `Copilot n\u2019a pas relu cette version de la PR${scope ? "" : ` (${input2.why})`} : la porte de fusion l\u2019a fait relire par le relais Lovable, pay\xE9 en cr\xE9dits Lovable.`
         )
       ],
       ...scope ? [
@@ -1200,30 +1200,26 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     ].join("\n");
     return { text, rest: rest2 };
   };
-  const now = await gh.rest("GET", gh.repoPath(`/pulls/${input2.number}`));
-  if (now.status !== 200 || now.data?.head?.sha !== input2.head) {
-    log(`Lovable : la t\xEAte a boug\xE9 pendant la relecture (ou la PR est introuvable), rien n\u2019est post\xE9`);
-    return { kind: "moved" };
-  }
   const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, "Copilot"];
-  let seen = false;
   let ofHead = false;
-  let last = "";
-  for (let page = 1; !input2.askedBy; page++) {
+  for (let page = 1; !input2.askedBy && !ofHead; page++) {
     const batch = await gh.rest("GET", gh.repoPath(`/pulls/${input2.number}/reviews?per_page=100&page=${page}`));
     if (batch.status !== 200) break;
     const list2 = batch.data ?? [];
     for (const r of list2) {
       if (!copilotNames.includes(r.user?.login ?? "") || r.state === "DISMISSED" || r.state === "PENDING") continue;
-      seen = true;
-      last = r.commit_id ?? "";
-      if (last === input2.head) ofHead = true;
+      if (r.commit_id === input2.head) ofHead = true;
     }
     if (list2.length < 100) break;
   }
-  if (seen) {
-    log(`Lovable : Copilot a relu ${ofHead ? "cette version" : "une version ant\xE9rieure"} de la PR pendant la relecture, rien n\u2019est post\xE9`);
-    return { kind: "copilot", commit: ofHead ? input2.head : last };
+  if (ofHead) {
+    log("Lovable : Copilot a relu cette version de la PR pendant la relecture, rien n\u2019est post\xE9");
+    return { kind: "copilot", commit: input2.head };
+  }
+  const now = await gh.rest("GET", gh.repoPath(`/pulls/${input2.number}`));
+  if (now.status !== 200 || now.data?.head?.sha !== input2.head) {
+    log(`Lovable : la t\xEAte a boug\xE9 pendant la relecture (ou la PR est introuvable), rien n\u2019est post\xE9`);
+    return { kind: "moved" };
   }
   const { threads: posted, rest } = await post(gh, input2.number, input2.head, threads, body);
   const followed = followUps(input2.head, rest);
@@ -1330,9 +1326,10 @@ function parseSnapshot(pr, viewer = "", app = "") {
       if (m?.[1] === pr.headRefOid && m[2]) appFailure = m[2];
     }
   }
-  const lovable = present([...pr.gateReviews?.nodes ?? [], ...pr.lateGateReviews?.nodes ?? []]).find(
+  const relayed = present([...pr.gateReviews?.nodes ?? [], ...pr.lateGateReviews?.nodes ?? []]).filter(
     (r) => (!!viewer && r.author?.login === viewer || !!app && r.author?.__typename === "Bot" && r.author.login === app) && r.body.startsWith(LOVABLE_MARK) && r.commit && r.submittedAt
-  );
+  ).sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
+  const lovable = relayed.find((r) => r.commit.oid === pr.headRefOid) ?? relayed.at(-1);
   return {
     id: pr.id,
     number: pr.number,
@@ -1464,8 +1461,7 @@ function reviewedBefore(s) {
   return s.copilotReviews.length > 0 || s.lovableReview !== null;
 }
 function withoutReview(s, reason, lovable) {
-  if (!reviewedBefore(s)) return { kind: "unreviewed", reason, lovable };
-  return { kind: "done", by: s.copilotReviews.length > 0 ? "copilot" : "lovable", missed: reason };
+  return reviewedBefore(s) ? { kind: "unreviewed", reason, lovable, later: true } : { kind: "unreviewed", reason, lovable };
 }
 function reviewState(s, cfg, now) {
   const byCopilot = s.copilotReviews.some((r) => r.commit === s.head);
@@ -1506,15 +1502,19 @@ function decide(s, ci, review, quota, lovable = false, relayFree = true) {
   let r = review;
   let request = false;
   if (wantsRequest(s, ci, r)) {
-    if (quota?.exhausted) r = withoutReview(s, "quota", null);
-    else if (lovable && quota?.overage) r = withoutReview(s, "overage", null);
+    const failed = s.note?.head === s.head ? s.note.lovable : null;
+    if (quota?.exhausted) r = withoutReview(s, "quota", failed);
+    else if (lovable && quota?.overage) r = withoutReview(s, "overage", failed);
     else {
       request = true;
       r = { kind: "waiting" };
     }
   }
   if (lovable && r.kind === "unreviewed" && r.lovable === null) r = { kind: "lovable", reason: r.reason };
-  const missed = r.kind === "unreviewed" ? { reason: r.reason, lovable: r.lovable, later: false } : r.kind === "done" && r.missed ? { reason: r.missed, lovable: null, later: true } : null;
+  if (r.kind === "unreviewed" && r.later) {
+    r = { kind: "done", by: s.copilotReviews.length > 0 ? "copilot" : "lovable", missed: r.reason, lovable: r.lovable };
+  }
+  const missed = r.kind === "unreviewed" ? { reason: r.reason, lovable: r.lovable, later: false } : r.kind === "done" && r.missed ? { reason: r.missed, lovable: r.lovable ?? null, later: true } : null;
   const note = missed && (s.note?.head !== s.head || s.note.reason !== missed.reason || s.note.lovable !== missed.lovable || s.note.later !== missed.later) ? missed : null;
   if (ci.state === "green" && s.unresolvedThreads === 0 && (r.kind === "done" || r.kind === "unreviewed")) {
     return {
@@ -1532,7 +1532,10 @@ function decide(s, ci, review, quota, lovable = false, relayFree = true) {
         description: clip(`NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` \xB7 ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ""}`)
       } : r.missed ? {
         state: "success",
-        description: clip(`Pr\xEAte \u2014 CI verte, aucun fil ouvert \xB7 relue sur une version pr\xE9c\xE9dente (${REASONS[r.missed]})`)
+        // Both reasons would pass the 140 characters: the note names them.
+        description: clip(
+          r.lovable ? "Pr\xEAte \u2014 CI verte, aucun fil ouvert \xB7 relue sur une version pr\xE9c\xE9dente, celle-ci ni par Copilot ni par Lovable" : `Pr\xEAte \u2014 CI verte, aucun fil ouvert \xB7 relue sur une version pr\xE9c\xE9dente (${REASONS[r.missed]})`
+        )
       } : r.by === "lovable" ? { state: "success", description: "Pr\xEAte \u2014 CI verte, relue par Lovable \xE0 la place de Copilot, aucun fil ouvert" } : { state: "success", description: "Pr\xEAte \u2014 CI verte, relue par Copilot, aucun fil ouvert" }
     };
   }
@@ -1603,12 +1606,13 @@ function noteBody(head, reason, quota, lovable = null, later = false) {
   const reset = (reason === "quota" || reason === "overage") && quota?.resetAt ? ` (remise \xE0 z\xE9ro le ${quota.resetAt.slice(0, 10)})` : "";
   if (later) {
     return [
-      `${NOTE_MARK} head=${head} reason=${reason} later=1 -->`,
+      `${NOTE_MARK} head=${head} reason=${reason}${lovable ? ` lovable=${lovable}` : ""} later=1 -->`,
       `**Pas de revue Copilot sur \`${head.slice(0, 7)}\`** : ${REASONS[reason]}${reset}.`,
+      ...lovable ? ["", `**Ni de relecture Lovable** : ${LOVABLE_REASONS[lovable]}.`] : [],
       "",
-      "Une version pr\xE9c\xE9dente de cette PR a \xE9t\xE9 relue : celle-ci ne bloque pas la PR, merge-gate passe en succ\xE8s d\xE8s que la CI est verte et qu\u2019aucun fil n\u2019est ouvert. Le relais Lovable ne relit que la premi\xE8re version d\u2019une PR.",
+      lovable ? "Le relais Lovable relit chaque version que Copilot ne peut pas relire ; il n\u2019a pas pu relire celle-ci. Une version pr\xE9c\xE9dente de cette PR a \xE9t\xE9 relue : celle-ci ne bloque pas la PR, merge-gate passe en succ\xE8s d\xE8s que la CI est verte et qu\u2019aucun fil n\u2019est ouvert." : "Une version pr\xE9c\xE9dente de cette PR a \xE9t\xE9 relue : celle-ci ne bloque pas la PR, merge-gate passe en succ\xE8s d\xE8s que la CI est verte et qu\u2019aucun fil n\u2019est ouvert. Aucun relais Lovable n\u2019est branch\xE9 sur ce d\xE9p\xF4t pour la relire \xE0 la place de Copilot.",
       "",
-      "Un nouveau commit relance la demande de revue, sauf quand une demande Copilot reste en file sans r\xE9ponse."
+      lovable ? "Un nouveau commit relance la tentative de revue, sauf quand une demande Copilot reste en file sans r\xE9ponse : seul le relais Lovable retente alors." : "Un nouveau commit relance la demande de revue, sauf quand une demande Copilot reste en file sans r\xE9ponse."
     ].join("\n");
   }
   return [
@@ -1678,7 +1682,8 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
       return p;
     }
     requested = failure === null ? ` \xB7 Copilot demand\xE9 (${cfg.copilotEffort})` : ` \xB7 demande ${failure.detail}`;
-    return failure === null ? p : decide(snapshot, ci, withoutReview(snapshot, failure.reason, null), quota, lovable, relayFree);
+    const failed = snapshot.note?.head === snapshot.head ? snapshot.note.lovable : null;
+    return failure === null ? p : decide(snapshot, ci, withoutReview(snapshot, failure.reason, failed), quota, lovable, relayFree);
   };
   plan = await ask(s, plan);
   let reviewed = "";
@@ -1693,10 +1698,12 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
       await apply(gh, s, plan, quota, runUrl, true);
       let labelFailure = "";
       try {
+        const off = await gh.rest("DELETE", gh.repoPath(`/issues/${number}/labels/${encodeURIComponent(RELAY_LABEL)}`));
+        if (off.status >= 300 && off.status !== 404) labelFailure = ` \xB7 retrait du label ${RELAY_LABEL} en \xE9chec : GitHub ${off.status}`;
         const res = await gh.rest("POST", gh.repoPath(`/issues/${number}/labels`), { labels: [RELAY_LABEL] });
         if (res.status >= 400) throw new Error(`GitHub : ${res.status}`);
       } catch (err) {
-        labelFailure = ` \xB7 label ${RELAY_LABEL} en \xE9chec : ${err instanceof Error ? err.message : String(err)}`;
+        labelFailure += ` \xB7 label ${RELAY_LABEL} en \xE9chec : ${err instanceof Error ? err.message : String(err)}`;
       }
       const facts2 = `CI ${ci.state} \xB7 ${s.unresolvedThreads} fil(s) \xB7 revue ${review.kind}${quota ? ` \xB7 quota ${quota.remaining ?? "?"}${quota.overageRemaining === null ? "" : ` (overage ${quota.overageRemaining})`}` : ""}`;
       return `#${number} ${s.head.slice(0, 7)} \u2014 ${facts2}${requested} \u2192 ${plan.kind}${plan.status ? ` : ${plan.status.description}` : ""}${labelFailure} \xB7 relecture confi\xE9e \xE0 ${cfg.reviewerApp}`;
@@ -1721,18 +1728,15 @@ async function gatePullRequest(gh, number, cfg, runUrl, opts = {}) {
     if (fresh.head !== s.head) return `#${number} ${s.head.slice(0, 7)} \u2014${reviewed} \xB7 la t\xEAte a boug\xE9 depuis : son run d\xE9cidera`;
     ci = ciVerdict(fresh.checks, cfg);
     if (outcome.kind === "copilot") {
-      const head = s.head;
-      const seen = { commit: outcome.commit, submittedAt: now.toISOString(), comments: 0 };
-      if (fresh.copilotReviews.some((r) => r.commit === head)) s = fresh;
-      else if (outcome.commit === head) s = { ...fresh, copilotReviews: [...fresh.copilotReviews, seen] };
-      else s = { ...fresh, gateStatus: null, copilotReviews: fresh.copilotReviews.length > 0 ? fresh.copilotReviews : [seen] };
-      const current = reviewState(s, cfg, now);
-      if (wantsRequest(s, ci, current)) quota = await readQuota(gh);
-      plan = await ask(s, decide(s, ci, current, quota, lovable));
+      const head = fresh.head;
+      const seen = { commit: head, submittedAt: now.toISOString(), comments: 0 };
+      s = fresh.copilotReviews.some((r) => r.commit === head) ? fresh : { ...fresh, copilotReviews: [...fresh.copilotReviews, seen] };
+      plan = decide(s, ci, reviewState(s, cfg, now), quota, lovable);
     } else if (outcome.kind === "reviewed") {
       s = {
         ...fresh,
-        lovableReview: fresh.lovableReview ?? { commit: s.head, submittedAt: now.toISOString() },
+        // Counted even when GraphQL does not list it yet; an earlier version's review is not this head's.
+        lovableReview: fresh.lovableReview?.commit === fresh.head ? fresh.lovableReview : { commit: fresh.head, submittedAt: now.toISOString() },
         unresolvedThreads: Math.max(fresh.unresolvedThreads, outcome.threads)
       };
       plan = decide(s, ci, reviewState(s, cfg, now), quota, lovable);

@@ -322,7 +322,7 @@ export interface WebhookPayload {
   label?: { name?: string };
   sender?: { login?: string; type?: string };
   repository?: { name?: string; owner?: { login?: string } };
-  pull_request?: { number?: number };
+  pull_request?: { number?: number; head?: { sha?: string } };
   number?: number;
   issue?: { number?: number; pull_request?: unknown };
   comment?: { id?: number; body?: string; user?: { login?: string; type?: string } };
@@ -346,7 +346,7 @@ export interface Asked extends PullRef {
   head?: string;
 }
 
-/** How a review ended, for what follows it: its outcome, or an error it threw (`transient`: the next sweep may do better). */
+/** How a review ended, for what follows it: its outcome, or an error it threw (`transient`: a later try may do better — the gate hands a head over again, a person asks again). */
 export type Ended =
   | { kind: 'reviewed'; read: number; unread: number }
   | { kind: 'failed'; failure: LovableFailure; threads: number }
@@ -415,10 +415,46 @@ const pullRef = (payload: WebhookPayload, number: number | undefined): PullRef |
   return { owner, repo, number };
 };
 
-/** The pull request the gate handed over, when a webhook says it added RELAY_LABEL: reviewed by the rules. */
-export function handedOver(event: string, payload: WebhookPayload): PullRef | null {
+/**
+ * The pull request and the head the gate handed over, when a webhook says it added RELAY_LABEL: that head is
+ * reviewed by the rules. The gate takes the label off before adding it, so each hand-over is a new webhook.
+ */
+export function handedOver(event: string, payload: WebhookPayload): (PullRef & { head: string }) | null {
   if (event !== 'pull_request' || payload.action !== 'labeled' || payload.label?.name !== RELAY_LABEL) return null;
-  return pullRef(payload, payload.pull_request?.number ?? payload.number);
+  const ref = pullRef(payload, payload.pull_request?.number ?? payload.number);
+  const head = payload.pull_request?.head?.sha ?? '';
+  return ref && /^[0-9a-f]{40}$/i.test(head) ? { ...ref, head } : null;
+}
+
+/**
+ * The heads handed over while a review of the same pull request was in flight, kept all: a late webhook for an
+ * earlier head never overwrites the hand-over of a later one.
+ */
+export function queueHandOver(queued: ReadonlySet<string> | undefined, heads: Iterable<string>): Set<string> {
+  const next = new Set(queued);
+  // Taken out and added again: the set's last head is the one handed over most recently.
+  for (const head of heads) {
+    next.delete(head);
+    next.add(head);
+  }
+  return next;
+}
+
+/** The head a pass answers the hand-over of: the current head when it was handed over, else the most recently queued. */
+export function handedHead(handOvers: ReadonlySet<string> | undefined, head: string): string | undefined {
+  if (handOvers === undefined) return undefined;
+  return handOvers.has(head) ? head : [...handOvers].at(-1);
+}
+
+/**
+ * The labels the rules read: RELAY_LABEL only when a hand-over named this head (the webhook that added it, or a
+ * hand-over by hand). The label on the pull request says nothing of the head it was added for — it may be left
+ * from an earlier version, from a hand-over never answered, or from a gate older than the one that takes it off
+ * first — so on its own it hands nothing over: the next version is reviewed only if the gate hands it over.
+ */
+export function rulesLabels(labels: string[], head: string, handOver: string | undefined, byHand = false): string[] {
+  const rest = labels.filter((name) => name !== RELAY_LABEL);
+  return byHand || handOver === head ? [...rest, RELAY_LABEL] : rest;
 }
 
 /**
@@ -455,9 +491,10 @@ const appReviewsOnHead = (pr: PrFacts, rules: Rules) =>
   );
 
 /**
- * Whether the app reviews the pull request now. Unasked, it stands in for Copilot only: once a pull request,
- * never over Copilot's review, never twice on a head the relay failed on, and only once the pull request is
- * finalized. Asked by a person, it reviews the head whatever Copilot did, draft included, unless the app
+ * Whether the app reviews the pull request now. Unasked, it stands in for Copilot only: on each version the
+ * merge gate hands over (RELAY_LABEL), and on its own (Copilot silent, its credits spent, never asked) for a
+ * pull request's first review only; never over Copilot's review of the head, never twice on a head, never on a
+ * head the relay failed on, and only once the pull request is finalized. Asked by a person, it reviews the head whatever Copilot did, draft included, unless the app
  * already reviewed that very head (asked or standing in) and read every file of it; an asked review counts for
  * none of the rules above. A head whose latest review of the app left files unread is asked again to read
  * those files only (`only`, and `after` the cut of a list cut for GitHub's size limit): the continuation of
@@ -513,7 +550,12 @@ export async function unreadOnHead(gh: Api, number: number, head: string, app: s
 }
 
 function byRules(pr: PrFacts, now: Date, rules: Rules, quota: Quota | null): Decision {
-  const copilot = pr.reviews.some((r) => [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'].includes(r.login));
+  const byCopilot = (r: PrFacts['reviews'][number]) => [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'].includes(r.login);
+  // Only a review GitHub places on this head counts for it: one it names no commit for read a commit since
+  // pushed away, never the head (the gate counts it the same way, snapshot.ts).
+  const onThisHead = (r: PrFacts['reviews'][number]) => r.commit === pr.head;
+  const copilot = pr.reviews.some(byCopilot);
+  const copilotOnHead = pr.reviews.some((r) => byCopilot(r) && onThisHead(r));
   const workDraft = pr.draft && !pr.labels.includes(LABEL);
   // A stand-in review of this head that left files unread (the relay failing on them pass after pass) is
   // continued on those files only, unasked: never over Copilot's review, never once a continuation failed,
@@ -521,19 +563,24 @@ function byRules(pr: PrFacts, now: Date, rules: Rules, quota: Quota | null): Dec
   // The latest review of the app on the head says what is still unread, asked or standing in.
   const onHead = appReviewsOnHead(pr, rules);
   const unread = onHead.some((r) => byTheApp(r, rules)) ? unreadList(onHead.at(-1)?.body ?? '') : { paths: [], cut: false };
-  if (unread.paths.length > 0 && !copilot && !pr.stalledOnHead && !workDraft && onHead.length < MAX_REVIEWS_ON_HEAD) {
+  if (unread.paths.length > 0 && !copilotOnHead && !pr.stalledOnHead && !workDraft && onHead.length < MAX_REVIEWS_ON_HEAD) {
     return { review: true, why: `continuation of the app's review: ${count(unread)} file(s) left unread on this head`, ...scoped(unread) };
   }
-  if (pr.reviews.some((r) => byTheApp(r, rules))) {
-    return { review: false, reason: 'already reviewed by the app' };
+  if (pr.reviews.some((r) => byTheApp(r, rules) && onThisHead(r))) {
+    return { review: false, reason: 'already reviewed by the app on this head' };
   }
-  if (copilot) {
-    return { review: false, reason: 'Copilot already reviewed' };
+  if (copilotOnHead) {
+    return { review: false, reason: 'Copilot already reviewed this head' };
   }
   if (pr.failedOnHead) return { review: false, reason: 'the relay already failed on this head' };
   if (workDraft) return { review: false, reason: 'waiting for the pull request to be finalized' };
   if (pr.labels.includes(RELAY_LABEL)) {
-    return { review: true, why: 'the merge gate handed the review over (Copilot could not review)' };
+    return { review: true, why: 'the merge gate handed this version over (Copilot could not review it)' };
+  }
+  // Unhanded, the app stands in for the first review only: whether Copilot was asked for a later version, and
+  // when, the gate alone knows — it hands that version over when Copilot cannot review it.
+  if (copilot || pr.reviews.some((r) => byTheApp(r, rules))) {
+    return { review: false, reason: 'an earlier version was reviewed: a later one is reviewed when the merge gate hands it over' };
   }
   if (pr.copilotRequestedAt) {
     const elapsed = (now.getTime() - pr.copilotRequestedAt.getTime()) / 60_000;

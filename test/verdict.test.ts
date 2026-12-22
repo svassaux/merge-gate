@@ -148,9 +148,9 @@ describe('Copilot review', () => {
     assert.equal(reviewState(held({ copilotQueued: true, labeledAt: ago(25) }), cfg, NOW).kind, 'unreviewed');
   });
 
-  it('gives up on a later push queued for 20 minutes without failing it — the earlier review stands', () => {
+  it('gives up on a later push queued for 20 minutes, and marks it later', () => {
     const s = snap({ copilotQueued: true, copilotRequestedAt: ago(20), copilotReviews: [reviewed(OLD, 2)] });
-    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'copilot', missed: 'timeout' });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'timeout', lovable: null, later: true });
   });
 
   it('holds nothing for a request queued on a head already reviewed — a duplicate', () => {
@@ -158,9 +158,9 @@ describe('Copilot review', () => {
     assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'copilot' });
   });
 
-  it('takes the recorded verdict for a later push as done, without asking again', () => {
+  it('takes the recorded verdict for a later push, without asking again', () => {
     const s = snap({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null, later: false } });
-    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'copilot', missed: 'ignored' });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'ignored', lovable: null, later: true });
   });
 
   it('takes the recorded verdict for this head instead of asking again', () => {
@@ -401,10 +401,44 @@ describe('the Lovable relay in Copilot’s place', () => {
     assert.equal(run(s, QUOTA_OVERAGE, cfg, true).status?.description, 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert');
   });
 
-  it('never hands a later push to the relay — the first version’s review stands, this one noted', () => {
-    const plan = run(held({ lovableReview: { commit: OLD, submittedAt: ago(30) } }), QUOTA_OVERAGE, cfg, true);
+  it('hands every later push Copilot cannot review to the relay, and holds the pull request for it', () => {
+    for (const earlier of [{ lovableReview: { commit: OLD, submittedAt: ago(30) } }, { copilotReviews: [reviewed(OLD, 0)] }]) {
+      for (const [quota, reason] of [[QUOTA_OVERAGE, 'overage'], [QUOTA_OUT, 'quota']] as const) {
+        const s = held(earlier);
+        const plan = run(s, quota, cfg, true);
+        assert.equal(plan.kind, 'hold');
+        assert.equal(plan.request, false, 'Copilot is not asked: its credits are spent');
+        assert.deepEqual(plan.review, { kind: 'lovable', reason });
+        assert.equal(plan.note, null);
+        assert.equal(plan.status?.description, `Gardée en brouillon — Lovable relit (${REASONS[reason]})`);
+        assert.equal(wantsLovable(s, ciVerdict(s.checks, cfg), plan), true);
+      }
+    }
+    // A later push whose request sat queued past its timeout too: the relay reviews it.
+    const timedOut = held({ copilotReviews: [reviewed(OLD, 0)], copilotQueued: true, copilotRequestedAt: ago(25) });
+    assert.deepEqual(run(timedOut, QUOTA_OK, cfg, true).review, { kind: 'lovable', reason: 'timeout' });
+  });
+
+  it('opens a later push the relay failed on too in success, naming both reasons, and never calls the relay on it again', () => {
+    const s = held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'overage', lovable: 'credits', later: true } });
+    const plan = run(s, QUOTA_OVERAGE, cfg, true);
     assert.equal(plan.kind, 'open');
-    assert.deepEqual(plan.review, { kind: 'done', by: 'lovable', missed: 'overage' });
-    assert.deepEqual(plan.note, { reason: 'overage', lovable: null, later: true });
+    assert.deepEqual(plan.review, { kind: 'done', by: 'copilot', missed: 'overage', lovable: 'credits' });
+    assert.equal(plan.note, null, 'the note already says so');
+    assert.equal(plan.status?.state, 'success');
+    assert.equal(
+      plan.status?.description,
+      'Prête — CI verte, aucun fil ouvert · relue sur une version précédente, celle-ci ni par Copilot ni par Lovable',
+    );
+    // A note written before the relay reviewed every version (no `lovable=`) hands the head to the relay now.
+    const old = held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'quota', lovable: null, later: true } });
+    assert.equal(run(old, QUOTA_OUT, cfg, true).review.kind, 'lovable');
+    // Its timeout note no longer holds once nothing is queued, but the relay's failure it records does: the
+    // head opens on the earlier version's review, the relay not asked again.
+    const timedOut = held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'timeout', lovable: 'credits', later: true } });
+    const again = run(timedOut, QUOTA_OUT, cfg, true);
+    assert.equal(again.request, false);
+    assert.deepEqual(again.review, { kind: 'done', by: 'copilot', missed: 'quota', lovable: 'credits' });
+    assert.equal(wantsLovable(timedOut, ciVerdict(timedOut.checks, cfg), again), false);
   });
 });
