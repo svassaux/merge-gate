@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export interface Response<T> {
   status: number;
   data: T;
@@ -126,4 +128,59 @@ export class GitHub implements Api {
       return { status: res.status, data: data as T };
     }
   }
+}
+
+export interface FileText {
+  text: string;
+  /**
+   * Whether `text` is what Git holds at that path, to the byte: not a symbolic link, for which GitHub gives the
+   * text of its target under the link's own hash, nor a file that is not UTF-8.
+   */
+  exact: boolean;
+}
+
+/** A text file at `ref` (its text `''` for an empty one), or null: absent, binary, or over the contents API's 1 MB. */
+export async function readFile(gh: Api, path: string, ref: string): Promise<FileText | null> {
+  const encoded = path.split('/').map(encodeURIComponent).join('/');
+  const res = await gh.rest<{ type?: string; encoding?: string; content?: string; sha?: string } | null>('GET', gh.repoPath(`/contents/${encoded}?ref=${ref}`));
+  if (res.status !== 200 || res.data?.type !== 'file' || res.data.encoding !== 'base64' || typeof res.data.content !== 'string') return null;
+  const text = Buffer.from(res.data.content, 'base64').toString('utf8');
+  if (text.includes('\u0000')) return null;
+  const blob = createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest('hex');
+  return { text, exact: blob === res.data.sha };
+}
+
+export async function readText(gh: Api, path: string, ref: string): Promise<string | null> {
+  return (await readFile(gh, path, ref))?.text ?? null;
+}
+
+/** Every page of a REST list (`path` without a query), 30 pages at most; `complete` false when a page failed or the 30 were full. */
+export async function listAll<T>(gh: Api, path: string): Promise<{ items: T[]; complete: boolean }> {
+  const items: T[] = [];
+  for (let page = 1; page <= 30; page++) {
+    const r = await gh.rest<T[] | null>('GET', `${path}?per_page=100&page=${page}`);
+    if (r.status !== 200) return { items, complete: false };
+    const list = r.data ?? [];
+    items.push(...list);
+    if (list.length < 100) return { items, complete: true };
+  }
+  return { items, complete: false };
+}
+
+/** Whether a login can write to the repository. */
+export async function canWrite(gh: Api, login: string): Promise<boolean> {
+  const response = await gh.rest<{ permission?: string }>('GET', gh.repoPath(`/collaborators/${encodeURIComponent(login)}/permission`));
+  return response.status === 200 && ['admin', 'maintain', 'write'].includes(response.data?.permission ?? '');
+}
+
+/** Runs `work` over `items`, `n` at a time. */
+export async function each<T>(items: readonly T[], n: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const item = items[next++] as T;
+      await work(item);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
 }

@@ -201,3 +201,93 @@ export function anchor(line: number, a: Pick<Annotated, 'commentable' | 'added'>
   }
   return null;
 }
+
+/** How deep `changedLines` pairs the lines between two pairs: a file made to nest without end would exhaust the stack. */
+const DEPTH = 50;
+
+/**
+ * The lines of `after` that `before` does not hold, 1-based. A removal leaves no line of its own: the lines
+ * on both sides of the gap stand for it. Never too few: a line left out sits in both texts, in the same
+ * order; where the lines repeat too much to be paired (none is unique in a stretch, or stretches nest past
+ * `DEPTH`), the whole stretch counts, and lines added to a run of the same ones, or taken from it, count
+ * wherever in the run they may have been. A line holds its end: the last one changes with the final newline.
+ */
+export function changedLines(before: string, after: string): Set<number> {
+  const linesOf = (text: string) => (text === '' ? [] : text.split(/(?<=\n)/));
+  const a = linesOf(before);
+  const b = linesOf(after);
+  const changed = new Set<number>();
+  /** Compares a[a0, a1) with b[b0, b1). */
+  const walk = (a0: number, a1: number, b0: number, b1: number, depth: number): void => {
+    while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) {
+      a0++;
+      b0++;
+    }
+    while (a0 < a1 && b0 < b1 && a[a1 - 1] === b[b1 - 1]) {
+      a1--;
+      b1--;
+    }
+    // What was only added, or only removed, sits as low as it can: the same text comes of it one line higher
+    // each time the line above is the last of them.
+    if (b0 === b1) {
+      if (a0 === a1) return;
+      let up = 0;
+      while (a0 > up && b0 > up && a[a0 - up - 1] === a[a1 - up - 1]) up++;
+      for (let n = b0 - up; n <= b0 + 1; n++) if (n >= 1 && n <= b.length) changed.add(n);
+      return;
+    }
+    if (a0 === a1) {
+      let from = b0;
+      while (from > 0 && b[from - 1] === b[from + b1 - b0 - 1]) from--;
+      for (let n = from + 1; n <= b1; n++) changed.add(n);
+      return;
+    }
+    const pairs = depth === DEPTH ? [] : uniquePairs(a, a0, a1, b, b0, b1);
+    if (pairs.length === 0) {
+      for (let n = b0 + 1; n <= b1; n++) changed.add(n);
+      return;
+    }
+    for (const [i, j] of pairs) {
+      walk(a0, i, b0, j, depth + 1);
+      a0 = i + 1;
+      b0 = j + 1;
+    }
+    walk(a0, a1, b0, b1, depth + 1);
+  };
+  walk(0, a.length, 0, b.length, 0);
+  return changed;
+}
+
+/** The lines found once in each stretch, paired: the longest run of them that keeps the same order in both. */
+function uniquePairs(a: readonly string[], a0: number, a1: number, b: readonly string[], b0: number, b1: number): [number, number][] {
+  /** Where each line sits, or -1 when it sits there twice. */
+  const places = (lines: readonly string[], from: number, to: number) => {
+    const at = new Map<string, number>();
+    for (let i = from; i < to; i++) at.set(lines[i] as string, at.has(lines[i] as string) ? -1 : i);
+    return at;
+  };
+  const inB = places(b, b0, b1);
+  const pairs: { i: number; j: number; before: number }[] = [];
+  /** `runs[k]`: the pair that ends, the earliest in `b`, a run of k + 1 pairs. */
+  const runs: number[] = [];
+  for (const [line, i] of places(a, a0, a1)) {
+    const j = inB.get(line) ?? -1;
+    if (i < 0 || j < 0) continue;
+    let low = 0;
+    let high = runs.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if ((pairs[runs[mid] as number]?.j ?? 0) < j) low = mid + 1;
+      else high = mid;
+    }
+    pairs.push({ i, j, before: low > 0 ? (runs[low - 1] as number) : -1 });
+    runs[low] = pairs.length - 1;
+  }
+  const out: [number, number][] = [];
+  for (let k = runs.at(-1) ?? -1; k >= 0; ) {
+    const p = pairs[k] as (typeof pairs)[number];
+    out.push([p.i, p.j]);
+    k = p.before;
+  }
+  return out.reverse();
+}

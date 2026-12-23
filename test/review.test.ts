@@ -3,11 +3,13 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { anchor, annotate } from '../src/diff.ts';
 import type { Api, Response } from '../src/github.ts';
-import { ASKED_MARK, LOVABLE_MARK, unreadPaths } from '../src/model.ts';
-import { COMPARE_SCHEMA, FINDINGS_FACTS_SCHEMA, VERDICTS_SCHEMA } from '../src/prompts.ts';
+import { ASKED_MARK, leftLine, leftOf, LOVABLE_MARK, unreadPaths } from '../src/model.ts';
+import type { RawThread } from '../src/history.ts';
+import { COMPARE_SCHEMA, FINDINGS_FACTS_SCHEMA, GROUPS_SCHEMA, VERDICTS_LATER_SCHEMA, VERDICTS_SCHEMA } from '../src/prompts.ts';
 import { RelayError, type JsonAnswer, type JsonRequest, type Relay } from '../src/relay.ts';
 import { DEEP, reviewWithLovable, SECOND, WIDE, type ReviewOptions } from '../src/review.ts';
 import { mentionsApp } from '../src/reviewer.ts';
+import { contentsOf } from './helpers.ts';
 
 /** A real patch and its head file (merge-gate #5): the review reads it as it would read GitHub's. */
 const real = (
@@ -19,6 +21,8 @@ const ann = annotate(real.patch);
 const ADDED = [...ann.added].sort((a, b) => a - b);
 const CONTEXT = [...ann.commentable].filter((n) => !ann.added.has(n)).sort((a, b) => a - b);
 const HEAD = 'c'.repeat(40);
+/** The version of the pull request reviewed before, in the tests of a later one. */
+const PREVIOUS = 'a'.repeat(40);
 
 interface Posted {
   body: string;
@@ -41,7 +45,14 @@ class FakeRepo implements Api {
   /** Statuses the review POST gets in turn; 200 once they run out. */
   reviewAnswers: number[] = [];
   /** Reviews already on the pull request, as GitHub lists them. */
-  existing: { id?: number; user: { login: string }; state: string; commit_id?: string; body?: string }[] = [];
+  existing: { id?: number; user: { login: string; type?: string }; state: string; commit_id?: string; body?: string; author_association?: string }[] = [];
+  isPrivate = true;
+  /** The real file at `PREVIOUS`; null: not there. */
+  before: string | null = null;
+  /** Other files, at the head and at `PREVIOUS`. */
+  others: Record<string, { head: string; before: string }> = {};
+  /** The review threads of the pull request; null: GitHub does not give them. */
+  threads: RawThread[] | null = null;
   /** Review comments already on the pull request, as GitHub lists them. */
   existingComments: { pull_request_review_id: number; path: string; line: number }[] = [];
   readonly posted: Posted[] = [];
@@ -55,7 +66,8 @@ class FakeRepo implements Api {
   }
 
   async graphql<T>(): Promise<T> {
-    throw new Error('the review reads nothing through GraphQL');
+    if (!this.threads) throw new Error('GraphQL 502');
+    return { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: this.threads } } } } as T;
   }
 
   async rest<T>(method: string, path: string, body?: unknown): Promise<Response<T>> {
@@ -63,7 +75,7 @@ class FakeRepo implements Api {
     const ok = (data: unknown) => ({ status: 200, data: data as T });
     if (method === 'GET' && short === '/pulls/9' && this.gone) return { status: 404, data: null as T };
     if (method === 'GET' && short === '/pulls/9') {
-      return ok({ title: 'A change', body: 'What it does.', head: { sha: this.head }, changed_files: this.files.length });
+      return ok({ title: 'A change', body: 'What it does.', head: { sha: this.head }, base: { repo: { private: this.isPrivate } }, changed_files: this.files.length });
     }
     if (method === 'GET' && short.startsWith('/pulls/9/files')) {
       if (this.filesStatus !== 200) return { status: this.filesStatus, data: { message: 'Sorry, the diff exceeded the maximum number of files' } as T };
@@ -71,9 +83,13 @@ class FakeRepo implements Api {
       return ok(paged(this.files.slice(0, 3_000), short));
     }
     if (method === 'GET' && short.startsWith('/contents/')) {
-      const file = decodeURIComponent(short.slice('/contents/'.length).split('?')[0] ?? '');
-      return file === real.path
-        ? ok({ type: 'file', encoding: 'base64', content: Buffer.from(real.content).toString('base64') })
+      const [name, query] = short.slice('/contents/'.length).split('?');
+      const path = decodeURIComponent(name ?? '');
+      const file = path === real.path ? { head: real.content, before: this.before } : this.others[path];
+      if (query !== `ref=${HEAD}` && query !== `ref=${PREVIOUS}`) throw new Error(`unexpected ${short}`);
+      const text = (query === `ref=${HEAD}` ? file?.head : file?.before) ?? null;
+      return text !== null
+        ? ok(contentsOf(text))
         : { status: 404, data: null as T };
     }
     if (method === 'GET' && short.startsWith('/pulls/9/reviews')) return ok(paged(this.existing, short));
@@ -99,9 +115,12 @@ const paged = <T>(list: T[], path: string): T[] => {
 };
 
 interface Proposed {
+  /** The real file, unless a test says otherwise. */
+  path?: string;
   line: number;
   severity: 'high' | 'medium' | 'low';
   title: string;
+  explanation?: string;
 }
 
 /**
@@ -110,7 +129,7 @@ interface Proposed {
  * throws for a call it names; `onCall` lets a test move its clock as the calls take their time.
  */
 class FakeRelay implements Relay {
-  readonly calls: { model: string; effort: string | null; verify: boolean; user: string; system: string }[] = [];
+  readonly calls: { model: string; effort: string | null; verify: boolean; user: string; system: string; schema: unknown }[] = [];
   findings: Proposed[] = [];
   finder: string = DEEP.id;
   onCall: () => void = () => undefined;
@@ -125,14 +144,26 @@ class FakeRelay implements Relay {
   compared: (Proposed & { path: string; other_path: string; other_line: number })[] = [];
   /** Where the verifier moves a candidate it keeps: where its finder put it, unless a test says otherwise. */
   relocate: (c: { path: string; line: number }) => { path: string; line: number } = (c) => c;
+  /** The discussion the verifier says raises a candidate, by the candidate's title. */
+  raisedIn: Record<string, number> = {};
+  /** The titles of the candidates the verifier says a discussion's answer settles. */
+  settles: string[] = [];
+  /** The titles the grouping call puts together. */
+  sameDefect: string[][] = [];
+  /** The candidates the verifier rejects as another's duplicate, by title: that one's title, or a number it makes up. */
+  duplicateOf: Record<string, string | number> = {};
 
   async json<T>(req: JsonRequest): Promise<JsonAnswer<T>> {
-    const verify = req.schema === VERDICTS_SCHEMA;
-    this.calls.push({ model: req.model, effort: req.effort, verify, user: req.user, system: req.system });
+    const verify = req.schema === VERDICTS_SCHEMA || req.schema === VERDICTS_LATER_SCHEMA;
+    this.calls.push({ model: req.model, effort: req.effort, verify, user: req.user, system: req.system, schema: req.schema });
     this.onCall();
     const error = this.fail(req, this.calls.length);
     if (error) throw error;
     const done = (value: unknown) => ({ value: value as T, usage: { prompt: 100, completion: 10, reasoning: 5 }, model: req.model, ms: 1000 });
+    if (req.schema === GROUPS_SCHEMA) {
+      const listed = JSON.parse(req.user.slice(req.user.indexOf('[', req.user.indexOf('===== FINDINGS')))) as { id: number; title: string }[];
+      return done({ groups: this.sameDefect.map((titles) => ({ ids: titles.flatMap((title) => listed.filter((f) => f.title === title).map((f) => f.id)), cause: 'one cause' })) });
+    }
     if (!verify) {
       if (this.offSchema) return done(this.offSchema(this.calls.length));
       if (req.schema === COMPARE_SCHEMA) return done({ findings: this.compared.map((f) => ({ category: 'drift', explanation: `Because ${f.title}.`, fix: 'Fix it.', ...f })) });
@@ -148,9 +179,14 @@ class FakeRelay implements Relay {
     // A candidate whose title says "passed over" gets no verdict, as a verifier may forget one; one that
     // says "no keep" a verdict with neither a yes nor a no.
     const judged = candidates.filter((c) => !c.title.includes('passed over'));
-    return done({
-      verdicts: judged.map((c) => (c.title.includes('no keep') ? { ...c, reason: 'traced' } : { ...c, ...this.relocate(c), keep: !c.title.includes('reject'), reason: 'traced' })),
-    });
+    const later = (c: Proposed) => (req.schema === VERDICTS_LATER_SCHEMA ? { discussion: this.raisedIn[c.title] ?? 0, ...(c.title.includes('not said settled') ? {} : { settled: this.settles.includes(c.title) }) } : {});
+    const verdict = (c: Proposed & { id: number; path: string }) => {
+      if (c.title.includes('no keep')) return { ...c, reason: 'traced' };
+      const of = this.duplicateOf[c.title];
+      const original = typeof of === 'string' ? candidates.find((o) => o.title === of)?.id : of;
+      return { ...c, ...this.relocate(c), keep: !c.title.includes('reject') && original === undefined, reason: original === undefined ? 'traced' : `duplicate of #${original}`, ...later(c) };
+    };
+    return done({ verdicts: judged.map(verdict) });
   }
 }
 
@@ -212,6 +248,7 @@ describe('the Lovable review', () => {
     assert.deepEqual(gh.posted.map((p) => p.comments.length), [2, 1, 0]);
     assert.match(gh.posted[1]?.body ?? '', /on a context line/);
     assert.match(gh.posted[2]?.body ?? '', /on an added line/);
+    assert.deepEqual(gh.posted.map((p) => leftOf(p.body)?.unsettled), [[], [real.path], [real.path]], 'the next version takes its file as new');
     assert.deepEqual(outcome.kind === 'reviewed' && outcome.threads, 0);
   });
 
@@ -1080,5 +1117,550 @@ describe('the Lovable review reads every file', () => {
     const outcome = await reviewWithLovable(gh, relay, { number: 9, head: HEAD, why: 'continuation', only: [decomposed], after: decomposed }, { ...options, limits: { concurrency: 1, ...SMALL } });
     assert.equal(outcome.kind, 'reviewed');
     assert.ok(relay.calls.some((c) => showed(c, 1)), 'the composed path is read');
+  });
+});
+
+describe('the Lovable review of a later version', () => {
+  const CHANGED = ADDED[0]!;
+  /** Added lines the version before already had, away from the changed one. */
+  const [READ, READ_TOO] = ADDED.filter((n) => n > CHANGED + 10) as [number, number];
+
+  const said = (id: string, body: string, login = 'svassaux') => ({ id, url: `https://github.com/svassaux/demo/pull/9#${id}`, body, authorAssociation: 'OWNER', author: { __typename: 'User', login } });
+  const thread = (isResolved: boolean, line: number, ...bodies: string[]): RawThread => {
+    const all = bodies.map((b, i) => said(`r${line}-${i}`, b));
+    return { isResolved, path: real.path, line, originalLine: line, diffSide: 'RIGHT', opening: { nodes: all.slice(0, 1) }, latest: { nodes: all.slice(-4) } };
+  };
+  /** The pull request after a second push: its first version was reviewed, one line changed since. */
+  const pushedAgain = () => {
+    const gh = new FakeRepo();
+    gh.existing = [{ id: 1, user: { login: 'lovable-reviewer[bot]', type: 'Bot' }, state: 'COMMENTED', commit_id: PREVIOUS, body: `${LOVABLE_MARK} head=${PREVIOUS} -->\n${leftLine({ unread: [], unsettled: [] })}\n### Relecture Lovable` }];
+    gh.before = real.content.split('\n').map((l, i) => (i === CHANGED - 1 ? 'what the line said before' : l)).join('\n');
+    gh.threads = [];
+    return gh;
+  };
+
+  it('opens a thread on what changed since, or on an important defect; the rest of the code already read goes to the body', async () => {
+    const gh = pushedAgain();
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: CHANGED, severity: 'medium', title: 'medium on the changed line' },
+      { line: READ, severity: 'medium', title: 'medium on code already read' },
+      { line: READ_TOO, severity: 'high', title: 'high on code already read' },
+    ];
+    await review(gh, relay);
+    const [posted] = gh.posted;
+    assert.deepEqual(new Set(posted?.comments.map((c) => c.line)), new Set([CHANGED, READ_TOO]));
+    assert.match(posted?.body ?? '', /Sur du code déjà relu[\s\S]*medium on code already read/);
+    assert.ok(relay.calls.some((c) => !c.verify && c.user.includes(`${real.path}: ${CHANGED}\n`)), 'the finders know the changed lines');
+  });
+
+  it('does not raise again what a thread holds: still open, or settled by its answer', async () => {
+    const gh = pushedAgain();
+    gh.threads = [thread(false, CHANGED, 'The lock is never released'), thread(true, READ, 'The retry has no limit', 'Intended: the caller bounds it')];
+    // On a private repository the answer of anyone let in counts, even of one who cannot write to it.
+    Object.assign(gh.threads[1]!.latest.nodes[1]!, { authorAssociation: 'NONE', author: { __typename: 'User', login: 'reader' } });
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: CHANGED, severity: 'high', title: 'the lock again' },
+      { line: READ, severity: 'high', title: 'reject the retry again' },
+      { line: READ, severity: 'high', title: 'this duplicate of it' },
+      { line: READ_TOO, severity: 'high', title: 'a new defect' },
+      { line: CHANGED, severity: 'high', title: 'reject what an open thread raises' },
+    ];
+    relay.raisedIn = { 'reject what an open thread raises': 1, 'the lock again': 1, 'reject the retry again': 2, 'this duplicate of it': 2 };
+    relay.settles = ['reject the retry again'];
+    relay.duplicateOf = { 'this duplicate of it': 'reject the retry again' };
+    await review(gh, relay);
+    const [posted] = gh.posted;
+    assert.deepEqual(posted?.comments.map((c) => c.line), [READ_TOO]);
+    assert.doesNotMatch(JSON.stringify(posted), /the retry again/);
+    assert.match(posted?.body ?? '', /Déjà signalées dans un fil encore ouvert\n.*the lock again.*#r\d+-0\)/, 'said in the body, with the link to its thread');
+    assert.match(posted?.body ?? '', / 1 remarque\(s\) déjà réglée\(s\)/);
+    // The models read the answer itself, not only the question.
+    assert.ok(relay.calls.filter((c) => c.verify).every((c) => /resolved[\s\S]*The retry has no limit[\s\S]*Intended: the caller bounds it/.test(c.user)));
+  });
+
+  it('raises again a point whose answer the code contradicts, on a changed line only, and links its thread', async () => {
+    const gh = pushedAgain();
+    gh.threads = [thread(true, CHANGED, 'The lock is never released', 'Fixed'), thread(true, READ, 'The retry has no limit', 'Fixed')];
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: CHANGED, severity: 'medium', title: 'the lock is still held' },
+      { line: READ, severity: 'high', title: 'the retry still has none' },
+    ];
+    relay.raisedIn = { 'the lock is still held': 1, 'the retry still has none': 2 };
+    await review(gh, relay);
+    const [posted] = gh.posted;
+    assert.deepEqual(posted?.comments.map((c) => c.line), [CHANGED]);
+    assert.ok(posted?.comments[0]?.body.includes(gh.threads[0]!.opening.nodes[0]!.url));
+    assert.match(posted?.body ?? '', /Sur du code déjà relu[\s\S]*the retry still has none/);
+  });
+
+  it('takes a thread for settled only by an answer that counts, and only one the call was shown', async () => {
+    const gh = pushedAgain();
+    gh.isPrivate = false;
+    gh.existing[0]!.author_association = 'OWNER';
+    const byDesign = said('stranger', 'By design, nothing to do', 'someone');
+    const closed = thread(true, READ, 'The retry has no limit');
+    gh.threads = [{ ...closed, latest: { nodes: [...closed.latest.nodes, { ...byDesign, authorAssociation: 'NONE' }] } }];
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: READ, severity: 'high', title: 'the retry still has none' },
+      { line: READ_TOO, severity: 'high', title: 'said to be in a thread too old for the call' },
+      { line: CHANGED, severity: 'medium', title: 'reject as settled by nobody' },
+    ];
+    // The oldest thread, answered, that the newer ones leave no room for.
+    const old = { ...thread(true, READ_TOO, 'Something else', 'Fixed'), path: 'src/old.ts' };
+    const newer = Array.from({ length: 200 }, () => thread(true, READ, 'x'.repeat(2_000), 'Done'));
+    gh.threads = [old, ...newer, ...gh.threads];
+    relay.raisedIn = { 'the retry still has none': gh.threads.length, 'said to be in a thread too old for the call': 1, 'reject as settled by nobody': gh.threads.length };
+    relay.settles = ['reject as settled by nobody'];
+    relay.findings.push({ line: CHANGED, severity: 'medium', title: 'reject, not said settled or not' });
+    await review(gh, relay);
+    const unverified = /#### Non vérifiées[^\n]*\n([\s\S]*)/.exec(gh.posted[0]?.body ?? '')?.[1] ?? '';
+    for (const title of ['reject as settled by nobody', 'reject, not said settled or not']) assert.ok(unverified.includes(title), title);
+    assert.deepEqual(gh.posted[0]?.comments.map((c) => c.line), [READ, READ_TOO], 'resolved by its author without an answer, it still holds');
+    assert.doesNotMatch(JSON.stringify(gh.posted[0]), /Déjà évoqué/);
+    assert.ok(relay.calls.every((c) => !c.user.includes('By design, nothing to do')));
+  });
+
+  it('loses no finding by grouping: a place already taken, or a thread that raised only one of them, leaves the thread to the other', async () => {
+    const gh = pushedAgain();
+    gh.before = null;
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: READ, severity: 'high', title: 'on the same line' },
+      { line: READ, severity: 'medium', title: 'the lead without a line' },
+      { line: READ_TOO, severity: 'medium', title: 'its other place' },
+    ];
+    relay.sameDefect = [['the lead without a line', 'its other place']];
+    await review(gh, relay);
+    assert.deepEqual(gh.posted[0]?.comments.map((c) => c.line), [READ, READ_TOO]);
+    const other = gh.posted[0]?.comments[1]?.body ?? '';
+    assert.ok(other.includes(`\`${real.path}:${READ}\` (the lead without a line)`), 'the thread names the one that found no line');
+
+    // The model names a group's members in any order: an important one still takes its line before a medium one.
+    const order = pushedAgain();
+    relay.findings = [
+      { line: READ, severity: 'high', title: 'important, on read code' },
+      { line: READ, severity: 'medium', title: 'on the same line' },
+      { line: CONTEXT.at(-1)!, severity: 'medium', title: 'its other place' },
+    ];
+    order.before = null;
+    relay.sameDefect = [['its other place', 'important, on read code']];
+    await review(order, relay);
+    assert.match(order.posted[0]?.comments.find((c) => c.line === READ)?.body ?? '', /important, on read code/);
+
+    const known = pushedAgain();
+    known.threads = [thread(true, READ, 'The retry has no limit', 'Fixed')];
+    relay.findings = [
+      { line: READ, severity: 'medium', title: 'the retry still has none' },
+      { line: READ_TOO, severity: 'high', title: 'a new defect' },
+    ];
+    relay.raisedIn = { 'the retry still has none': 1 };
+    relay.sameDefect = [['the retry still has none', 'a new defect']];
+    await review(known, relay);
+    assert.deepEqual(known.posted[0]?.comments.map((c) => c.line), [READ_TOO]);
+
+    // The thread keeps the link of the point already raised, the worst severity of the group, and sits on an added line.
+    assert.ok(known.posted[0]?.comments[0]?.body.includes(known.threads[0]!.opening.nodes[0]!.url));
+    const lead = pushedAgain();
+    lead.before = null;
+    relay.raisedIn = {};
+    relay.findings = [
+      { line: CONTEXT[0]!, severity: 'high', title: 'on a context line' },
+      { line: READ, severity: 'low', title: 'a minor one' },
+      { line: READ, severity: 'medium', title: 'on an added line' },
+    ];
+    relay.sameDefect = [['on a context line', 'on an added line']];
+    await review(lead, relay);
+    assert.deepEqual(lead.posted[0]?.comments.map((c) => c.line), [READ]);
+    assert.match(lead.posted[0]?.comments[0]?.body ?? '', /importante/);
+    const worst = pushedAgain();
+    worst.before = null;
+    relay.findings = [
+      { line: READ, severity: 'medium', title: 'the lesser' },
+      { line: READ_TOO, severity: 'high', title: 'the worse' },
+    ];
+    relay.sameDefect = [['the lesser', 'the worse']];
+    await review(worst, relay);
+    assert.deepEqual(worst.posted[0]?.comments.map((c) => c.line), [READ_TOO]);
+
+    // Two groups that share a finding are one defect: one thread, which names every place.
+    const twice = pushedAgain();
+    twice.before = null;
+    relay.raisedIn = {};
+    relay.findings = [CHANGED, READ, READ_TOO].map((line, i) => ({ line, severity: 'medium' as const, title: `place ${i}` }));
+    relay.sameDefect = [['place 0', 'place 1'], ['place 1', 'place 2']];
+    await review(twice, relay);
+    assert.deepEqual(twice.posted[0]?.comments.map((c) => c.line), [CHANGED]);
+    for (const [i, line] of [READ, READ_TOO].entries()) assert.ok(twice.posted[0]?.comments[0]?.body.includes(`\`${real.path}:${line}\` (place ${i + 1})`));
+  });
+
+  it('opens one thread for one defect seen at two places, and names the other place in it', async () => {
+    const defects: Proposed[] = [
+      { line: READ, severity: 'medium', title: 'seen from the caller' },
+      { line: CHANGED, severity: 'medium', title: 'seen from the function' },
+      { line: CHANGED, severity: 'medium', title: 'seen there again' },
+      { line: READ_TOO, severity: 'high', title: 'another defect' },
+    ];
+    const gh = pushedAgain();
+    const relay = new FakeRelay();
+    relay.findings = defects;
+    relay.sameDefect = [['seen from the caller', 'seen from the function', 'seen there again']];
+    await review(gh, relay);
+    const [posted] = gh.posted;
+    assert.deepEqual(new Set(posted?.comments.map((c) => c.line)), new Set([CHANGED, READ_TOO]), 'the place that changed carries the thread');
+    assert.equal(posted?.comments.length, 2);
+    const one = posted?.comments.find((c) => c.line === CHANGED)?.body ?? '';
+    assert.ok(one.includes(`${real.path}:${READ}`) && one.includes('seen from the caller'));
+    assert.ok(!one.includes(`${real.path}:${CHANGED}`), 'its own line is not another place');
+
+    // The grouping call fails: nothing is lost, each finding stands for itself.
+    const alone = pushedAgain();
+    relay.fail = (req) => (req.schema === GROUPS_SCHEMA ? new RelayError('error', 500, 'relais 500') : null);
+    await review(alone, relay);
+    assert.match(alone.posted[0]?.body ?? '', /Sur du code déjà relu[\s\S]*seen from the caller/);
+    assert.deepEqual(new Set(alone.posted[0]?.comments.map((c) => c.line)), new Set([CHANGED, READ_TOO]));
+    for (const { title } of defects) assert.ok(JSON.stringify(alone.posted[0]).includes(title), title);
+  });
+
+  it('opens it on whichever place changed, in another file too, and names every other place of the defect', async () => {
+    const text = (n: number) => Array.from({ length: 25 }, (_, k) => `export const marker${n}_${k} = ${k};`).join('\n');
+    const gh = pushedAgain();
+    gh.files = [...gh.files, filler('src/b.ts', 2)];
+    gh.others = { 'src/b.ts': { head: text(2), before: text(2).replace('marker2_4 = 4', 'marker2_4 = 7') } };
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: READ, severity: 'medium', title: 'seen from the caller' },
+      { path: 'src/b.ts', line: 5, severity: 'medium', title: 'seen from the function' },
+    ];
+    relay.sameDefect = [['seen from the caller', 'seen from the function']];
+    await review(gh, relay);
+    assert.deepEqual(gh.posted[0]?.comments.map((c) => [c.path, c.line]), [['src/b.ts', 5]]);
+    assert.ok(gh.posted[0]?.comments[0]?.body.includes(`\`${real.path}:${READ}\` (seen from the caller)`));
+
+    // The verifier rejects the finding on the changed line as a duplicate of the other: its place still opens the thread.
+    const duplicate = pushedAgain();
+    relay.findings = [
+      { line: READ, severity: 'medium', title: 'kept, on code already read' },
+      { line: CHANGED, severity: 'medium', title: 'this duplicate of it' },
+    ];
+    relay.sameDefect = [];
+    relay.duplicateOf = { 'this duplicate of it': 'kept, on code already read' };
+    const same = pushedAgain();
+    await review(duplicate, relay);
+    relay.findings = relay.findings.map((f) => ({ ...f, line: READ }));
+    await review(same, relay);
+    assert.match(same.posted[0]?.body ?? '', /Sur du code déjà relu[\s\S]*kept, on code already read/);
+    assert.doesNotMatch(same.posted[0]?.body ?? '', /Même cause/, 'a duplicate on the same line is no other place');
+    assert.deepEqual(duplicate.posted[0]?.comments.map((c) => c.line), [CHANGED]);
+    assert.match(duplicate.posted[0]?.comments[0]?.body ?? '', /kept, on code already read/);
+    assert.ok(duplicate.posted[0]?.comments[0]?.body.includes(`${real.path}:${READ}`));
+  });
+
+  it('leaves to the finding a duplicate repeats its place and its thread, and loses none that repeats nothing judged', async () => {
+    const relay = new FakeRelay();
+    // The thread still open that raises the duplicate raises the finding kept for it.
+    const raised = pushedAgain();
+    raised.threads = [thread(false, READ, 'The lock is never released')];
+    relay.findings = [
+      { line: CHANGED, severity: 'high', title: 'the lock again' },
+      { line: READ, severity: 'high', title: 'seen from its thread' },
+    ];
+    relay.duplicateOf = { 'seen from its thread': 'the lock again' };
+    relay.raisedIn = { 'seen from its thread': 1 };
+    await review(raised, relay);
+    assert.deepEqual(raised.posted[0]?.comments, []);
+    assert.match(raised.posted[0]?.body ?? '', new RegExp(`Déjà signalées dans un fil encore ouvert\\n.*the lock again.*#r${READ}-0\\)`));
+    // Even when the verifier gave that one no verdict.
+    const unsaid = pushedAgain();
+    unsaid.threads = raised.threads;
+    relay.findings[0]!.title = 'the lock, passed over';
+    relay.duplicateOf = { 'seen from its thread': 'the lock, passed over' };
+    await review(unsaid, relay);
+    assert.deepEqual(unsaid.posted[0]?.comments, []);
+    assert.match(unsaid.posted[0]?.body ?? '', new RegExp(`Déjà signalées dans un fil encore ouvert\\n.*the lock, passed over.*#r${READ}-0\\)`));
+    relay.findings[0]!.title = 'the lock again';
+    relay.duplicateOf = { 'seen from its thread': 'the lock again' };
+    const answered = pushedAgain();
+    answered.threads = [thread(true, READ, 'The lock is never released', 'Fixed')];
+    await review(answered, relay);
+    assert.match(answered.posted[0]?.comments[0]?.body ?? '', new RegExp(`Déjà évoqué dans \\[ce fil\\]\\(\\S+#r${READ}-0\\)`));
+
+    // It repeats one the verifier gave no verdict on: its place, the one that changed, opens the thread.
+    const passed = pushedAgain();
+    relay.raisedIn = {};
+    relay.findings = [
+      { line: READ, severity: 'high', title: 'passed over' },
+      { line: CHANGED, severity: 'high', title: 'seen where it changed' },
+    ];
+    relay.duplicateOf = { 'seen where it changed': 'passed over' };
+    passed.threads = [thread(true, READ_TOO, 'Something', 'Intended')];
+    await review(passed, relay);
+    assert.deepEqual(passed.posted[0]?.comments.map((c) => c.line), [CHANGED]);
+    assert.match(passed.posted[0]?.comments[0]?.body ?? '', /passed over[\s\S]*non vérifiée/i);
+
+    // One that repeats a finding rejected for itself is rejected with it; one that repeats a finding nobody
+    // proposed, or its own duplicate, was not judged.
+    const lost = pushedAgain();
+    relay.findings = [
+      { line: CHANGED, severity: 'high', title: 'reject this one' },
+      { line: CHANGED, severity: 'high', title: 'and the same again' },
+      { line: READ, severity: 'medium', title: 'of nothing' },
+      { line: READ_TOO, severity: 'medium', title: 'of the next' },
+      { line: READ, severity: 'medium', title: 'of the one before' },
+    ];
+    relay.duplicateOf = { 'and the same again': 'reject this one', 'of nothing': 99, 'of the next': 'of the one before', 'of the one before': 'of the next' };
+    await review(lost, relay);
+    const text = JSON.stringify(lost.posted[0]);
+    assert.doesNotMatch(text, /reject this one|and the same again/);
+    assert.match(lost.posted[0]?.body ?? '', /#### Non vérifiées[^\n]*\n[\s\S]*of nothing/);
+    const cycle = (lost.posted[0]?.body ?? '').split('\n').filter((l) => l.includes('of the next') || l.includes('of the one before'));
+    assert.equal(cycle.length, 1, 'one of the two stands for both');
+    assert.match(cycle[0] ?? '', /Même cause :.*of the (next|one before)\)/);
+    assert.match(lost.posted[0]?.body ?? '', /3 écartée\(s\) à la vérification, 2 non vérifiée\(s\), sur 5 candidate/);
+  });
+
+  it('takes for a number made up the finding of another call a duplicate is said to repeat', async () => {
+    const gh = pushedAgain();
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: CHANGED, severity: 'high', title: 'reject this one' },
+      { line: READ, severity: 'high', title: 'judged in another call' },
+    ];
+    relay.duplicateOf = { 'judged in another call': 1 };
+    await review(gh, relay, { ...options, limits: { batch: 1 } });
+    assert.match(JSON.stringify(gh.posted[0]), /judged in another call/);
+    assert.match(gh.posted[0]?.body ?? '', /1 écartée\(s\) à la vérification, 1 non vérifiée\(s\), sur 2 candidate/);
+  });
+
+  it('opens its thread on a public repository whatever thread a stranger opened there, until someone who counts answers it', async () => {
+    const by = (login: string, authorAssociation: string) => ({ authorAssociation, author: { __typename: 'User', login } });
+    const theirs = (...answers: string[]) => {
+      const t = thread(false, CHANGED, 'The lock is never released', ...answers);
+      Object.assign(t.opening.nodes[0]!, by('passer', 'NONE'));
+      Object.assign(t.latest.nodes[0]!, by('passer', 'NONE'));
+      return t;
+    };
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: CHANGED, severity: 'medium', title: 'the lock again' },
+      { line: READ, severity: 'high', title: 'passed over' },
+    ];
+    relay.raisedIn = { 'the lock again': 1 };
+    const gh = pushedAgain();
+    gh.isPrivate = false;
+    gh.threads = [theirs()];
+    await review(gh, relay);
+    assert.deepEqual(gh.posted[0]?.comments.map((c) => c.line), [READ, CHANGED]);
+    const answered = pushedAgain();
+    answered.isPrivate = false;
+    answered.threads = [theirs('Looking at it')];
+    await review(answered, relay);
+    assert.deepEqual(answered.posted[0]?.comments, []);
+  });
+
+  it('opens a thread on another place of an important defect when its own line is taken, and leaves to the next version one with none', async () => {
+    const taken = pushedAgain();
+    taken.before = null;
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: READ, severity: 'high', title: 'first there' },
+      { line: READ, severity: 'high', title: 'second there' },
+      { line: READ_TOO, severity: 'high', title: 'its duplicate' },
+    ];
+    relay.duplicateOf = { 'its duplicate': 'second there' };
+    await review(taken, relay);
+    assert.deepEqual(taken.posted[0]?.comments.map((c) => [c.line, /\*\*(first|second) there/.exec(c.body)?.[1]]), [[READ, 'first'], [READ_TOO, 'second']]);
+    assert.deepEqual(leftOf(taken.posted[0]?.body ?? '')?.unsettled, []);
+    // On code already read too, for an important defect no thread raised.
+    const read = pushedAgain();
+    await review(read, relay);
+    assert.deepEqual(read.posted[0]?.comments.map((c) => c.line), [READ, READ_TOO]);
+    // The place that changed first.
+    const changed = pushedAgain();
+    await review(changed, Object.assign(new FakeRelay(), { findings: [{ line: READ, severity: 'high', title: 'the function' }, { line: CHANGED, severity: 'high', title: 'its caller' }], duplicateOf: { 'its caller': 'the function' } }));
+    assert.deepEqual(changed.posted[0]?.comments.map((c) => c.line), [CHANGED]);
+    // Nowhere to go: its file counts as new for the next version, which can then open its thread.
+    relay.findings = relay.findings.slice(0, 2);
+    const crowded = pushedAgain();
+    await review(crowded, relay);
+    assert.deepEqual(crowded.posted[0]?.comments.map((c) => c.line), [READ]);
+    assert.match(crowded.posted[0]?.body ?? '', /#### Hors fil[^\n]*\n.*second there/);
+    assert.deepEqual(leftOf(crowded.posted[0]?.body ?? '')?.unsettled, [real.path]);
+    // A minor one never opens a thread, nor one the diff has no line for: nothing is left of them.
+    relay.findings = [relay.findings[0]!, { line: READ, severity: 'low', title: 'a minor one' }, { line: 9_999, severity: 'high', title: 'off the diff' }];
+    const minor = pushedAgain();
+    minor.before = null;
+    await review(minor, relay);
+    assert.match(minor.posted[0]?.body ?? '', /off the diff[\s\S]*a minor one|a minor one[\s\S]*off the diff/);
+    assert.deepEqual(leftOf(minor.posted[0]?.body ?? '')?.unsettled, []);
+  });
+
+  it('opens none for a defect a thread already raises, under another of its places too', async () => {
+    const gh = pushedAgain();
+    gh.threads = [thread(false, READ, 'The lock is never released')];
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: READ, severity: 'medium', title: 'the lock again' },
+      { line: CHANGED, severity: 'high', title: 'its other caller' },
+    ];
+    relay.raisedIn = { 'the lock again': 1 };
+    relay.sameDefect = [['the lock again', 'its other caller']];
+    await review(gh, relay);
+    assert.deepEqual(gh.posted[0]?.comments, []);
+    assert.match(gh.posted[0]?.body ?? '', /Déjà signalées dans un fil encore ouvert\n[\s\S]*its other caller.*#r\d+-0\)/);
+    // The open thread raises it whatever the severity the verifier gives it this time.
+    const minor = pushedAgain();
+    minor.threads = gh.threads;
+    relay.findings = relay.findings.map((f) => (f.title === 'the lock again' ? { ...f, severity: 'low' } : f));
+    await review(minor, relay);
+    assert.deepEqual(minor.posted[0]?.comments, []);
+
+    // Raised as important in a thread now closed: on code already read, its other place is nothing the review before missed.
+    const closed = pushedAgain();
+    closed.threads = [thread(true, READ, 'The lock is never released', 'Fixed')];
+    relay.findings = [
+      { line: READ, severity: 'high', title: 'the lock again' },
+      { line: READ_TOO, severity: 'high', title: 'its other caller' },
+    ];
+    await review(closed, relay);
+    assert.deepEqual(closed.posted[0]?.comments, []);
+    assert.match(closed.posted[0]?.body ?? '', /Sur du code déjà relu[\s\S]*its other caller/);
+  });
+
+  it('opens a thread on code already read for a finding nobody verified only where no thread sits on its file', async () => {
+    const relay = new FakeRelay();
+    relay.findings = [{ line: READ, severity: 'high', title: 'passed over' }];
+    const alone = pushedAgain();
+    await review(alone, relay);
+    assert.deepEqual(alone.posted[0]?.comments.map((c) => c.line), [READ]);
+    assert.deepEqual(leftOf(alone.posted[0]?.body ?? '')?.unsettled, [], 'its thread carries it to the next version');
+    const discussed = pushedAgain();
+    discussed.threads = [thread(true, READ_TOO, 'Something', 'Intended')];
+    await review(discussed, relay);
+    assert.deepEqual(discussed.posted[0]?.comments, []);
+    assert.match(discussed.posted[0]?.body ?? '', /#### Non vérifiées[^\n]*\n.*passed over/);
+    assert.deepEqual(leftOf(discussed.posted[0]?.body ?? '')?.unsettled, [real.path], 'the next version takes its file as new');
+  });
+
+  it('stays under the size GitHub takes, whatever the number of lists that are full', async () => {
+    const gh = pushedAgain();
+    gh.threads = [thread(false, CONTEXT[0]!, 'The lock is never released')];
+    const relay = new FakeRelay();
+    const many = (line: number, severity: Proposed['severity'], title: string) => Array.from({ length: 30 }, (_, i) => ({ line, severity, title: `${title} ${i}`, explanation: `${i} `.repeat(400) }));
+    relay.findings = [
+      ...many(CHANGED, 'low', 'minor'),
+      ...many(READ, 'medium', 'on code already read'),
+      ...many(READ_TOO, 'medium', 'passed over'),
+      ...many(CONTEXT[0]!, 'medium', 'raised'),
+      ...ADDED.map((line, i) => ({ line, severity: 'high' as const, title: `important ${i}`, explanation: `${i} `.repeat(400) })),
+    ];
+    relay.raisedIn = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`raised ${i}`, 1]));
+    await review(gh, relay, { ...options, limits: { threads: 1 } });
+    const body = gh.posted[0]?.body ?? '';
+    for (const heading of ['Hors fil', 'Au-delà du plafond', 'Déjà signalées', 'Sur du code déjà relu', 'Non vérifiées']) assert.match(body, new RegExp(`^#### ${heading}[^\\n]*\\n- `, 'm'));
+    assert.ok(body.length < 65_536, `${body.length} characters`);
+  });
+
+  it('leaves what it could not settle to the version after, in a line of its body', async () => {
+    const gh = new FakeRepo();
+    const locks = Array.from({ length: 13 }, (_, i) => ({ filename: `p${i}/pnpm-lock.yaml`, status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }));
+    // GitHub gives no patch of a file whose diff is too large.
+    gh.files = [...locks, { filename: 'src/huge.ts', status: 'modified' } as unknown as (typeof gh.files)[number], ...gh.files];
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: READ, severity: 'high', title: 'the first' },
+      { line: READ_TOO, severity: 'medium', title: 'past the cap' },
+    ];
+    await review(gh, relay, { ...options, limits: { threads: 1 } });
+    const next = pushedAgain();
+    next.existing[0]!.body = gh.posted[0]!.body.replaceAll(HEAD, PREVIOUS);
+    assert.deepEqual(leftOf(next.existing[0]!.body!), { unread: ['src/huge.ts'], unsettled: [real.path] });
+    relay.findings = [{ line: READ_TOO, severity: 'medium', title: 'past the cap' }];
+    await review(next, relay);
+    assert.deepEqual(next.posted[0]?.comments.map((c) => c.line), [READ_TOO]);
+
+    // Every file the finding past the cap speaks for, not only the one it sits on.
+    const grouped = pushedAgain();
+    grouped.before = null;
+    grouped.files = [...grouped.files, filler('src/b.ts', 2)];
+    relay.findings = [
+      { line: READ, severity: 'high', title: 'the first' },
+      { line: READ_TOO, severity: 'medium', title: 'past the cap' },
+      { path: 'src/b.ts', line: 5, severity: 'medium', title: 'its other place' },
+    ];
+    relay.sameDefect = [['past the cap', 'its other place']];
+    await review(grouped, relay, { ...options, limits: { threads: 1 } });
+    assert.deepEqual(new Set(leftOf(grouped.posted[0]!.body)?.unsettled), new Set([real.path, 'src/b.ts']));
+  });
+
+  it('opens the thread of a disagreement when either of its two sides changed', async () => {
+    const gh = pushedAgain();
+    const text = (n: number) => Array.from({ length: 25 }, (_, k) => `export const marker${n}_${k} = ${k};`).join('\n');
+    gh.files = [filler('src/a.ts', 1), filler('src/b.ts', 2), filler('src/c.ts', 3)];
+    gh.others = { 'src/a.ts': { head: text(1), before: text(1) }, 'src/b.ts': { head: text(2), before: text(2) }, 'src/c.ts': { head: text(3), before: text(3).replace('marker3_2 = 2', 'marker3_2 = 7') } };
+    const relay = new FakeRelay();
+    relay.facts = (req) => ['src/a.ts', 'src/b.ts', 'src/c.ts'].flatMap((path, i) => (showed(req, i + 1) ? [{ key: 'TIMEOUT_MS', path, line: 3, fact: `noted by part ${i + 1}` }] : []));
+    const side = { severity: 'medium' as const, path: 'src/a.ts' };
+    relay.compared = [
+      { ...side, line: 3, other_path: 'src/c.ts', other_line: 3, title: 'the other side changed' },
+      { ...side, line: 9, other_path: 'src/b.ts', other_line: 3, title: 'neither side changed' },
+    ];
+    await review(gh, relay, { ...options, limits: { concurrency: 1, ...SMALL } });
+    assert.deepEqual(gh.posted[0]?.comments.map((c) => [c.path, c.line]), [['src/c.ts', 3]], 'on the side that changed');
+    assert.match(gh.posted[0]?.comments[0]?.body ?? '', /\*\*Autre côté\*\* : `src\/a\.ts:3`/, 'naming the other');
+    assert.doesNotMatch(gh.posted[0]?.comments[0]?.body ?? '', /Même cause/);
+    assert.match(gh.posted[0]?.body ?? '', /Sur du code déjà relu[\s\S]*neither side changed/);
+    const past = new FakeRepo();
+    Object.assign(past, { files: gh.files, others: gh.others });
+    await review(past, relay, { ...options, limits: { concurrency: 1, threads: 1, ...SMALL } });
+    const posted = past.posted[0]?.comments[0]?.body ?? '';
+    assert.equal(past.posted[0]?.comments.length, 1);
+    const sides = posted.includes('neither side changed') ? ['src/a.ts', 'src/c.ts'] : ['src/a.ts', 'src/b.ts'];
+    assert.deepEqual(leftOf(past.posted[0]?.body ?? '')?.unsettled?.toSorted(), sides, 'past the cap, both sides are left to the next version');
+  });
+
+  it('counts every line as changed when GitHub no longer serves the version before', async () => {
+    const gh = pushedAgain();
+    gh.before = null;
+    const relay = new FakeRelay();
+    relay.findings = [{ line: READ, severity: 'medium', title: 'medium on code nobody can compare' }];
+    await review(gh, relay);
+    assert.deepEqual(gh.posted[0]?.comments.map((c) => c.line), [READ]);
+  });
+
+  it('still tells the changed lines apart when GitHub does not give the threads', async () => {
+    const gh = pushedAgain();
+    gh.threads = null;
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: READ, severity: 'medium', title: 'on code already read' },
+      { line: CHANGED, severity: 'medium', title: 'on the changed line' },
+    ];
+    await review(gh, relay);
+    assert.deepEqual(gh.posted[0]?.comments.map((c) => c.line), [CHANGED]);
+    assert.match(gh.posted[0]?.body ?? '', /Sur du code déjà relu[\s\S]*on code already read/);
+  });
+
+  it('leaves a first review as it was: every finding its thread, no call to group them', async () => {
+    const gh = pushedAgain();
+    // The same head was reviewed, and Copilot answered on an earlier one that it could not review it.
+    gh.existing = [
+      { id: 1, user: { login: 'Copilot', type: 'Bot' }, state: 'COMMENTED', commit_id: PREVIOUS, body: 'Copilot was unable to review this pull request because the user has reached their quota limit.' },
+      { id: 2, user: { login: 'lovable-reviewer[bot]', type: 'Bot' }, state: 'COMMENTED', commit_id: HEAD, body: `${ASKED_MARK} head=${HEAD} -->` },
+      // Someone let in to read a private repository, who cannot write to it, posts a review in our name.
+      { id: 3, user: { login: 'reader', type: 'User' }, author_association: 'NONE', state: 'COMMENTED', commit_id: PREVIOUS, body: `${LOVABLE_MARK} head=${PREVIOUS} -->\n${leftLine({ unread: [], unsettled: [] })}` },
+    ];
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: READ, severity: 'medium', title: 'one' },
+      { line: READ_TOO, severity: 'medium', title: 'two' },
+    ];
+    relay.sameDefect = [['one', 'two']];
+    await review(gh, relay);
+    assert.deepEqual(gh.posted[0]?.comments.map((c) => c.line), [READ, READ_TOO]);
+    assert.ok(relay.calls.every((c) => !c.user.includes('An earlier version') && c.schema !== GROUPS_SCHEMA && c.schema !== VERDICTS_LATER_SCHEMA));
   });
 });

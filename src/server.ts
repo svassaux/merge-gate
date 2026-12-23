@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { AppAuth } from './app-auth.ts';
-import { GitHub, HttpError, type Api } from './github.ts';
+import { canWrite, GitHub, HttpError, type Api } from './github.ts';
 import { APP_FAILED_MARK, ASKED_FAILED_MARK, COPILOT_LOGIN, LABEL, type LovableFailure, type Quota } from './model.ts';
 import { LovableRelay } from './relay.ts';
 import { reviewWithLovable } from './review.ts';
@@ -208,12 +208,6 @@ async function answerHandOver(gh: Api, number: number, head: string, log: (messa
   } catch (error) {
     log(`hand-over label error: ${errorText(error)}`);
   }
-}
-
-/** Whether a login may ask the app for a review: it can write to the repository. */
-async function canWrite(gh: Api, login: string): Promise<boolean> {
-  const response = await gh.rest<{ permission?: string }>('GET', gh.repoPath(`/collaborators/${encodeURIComponent(login)}/permission`));
-  return response.status === 200 && ['admin', 'maintain', 'write'].includes(response.data?.permission ?? '');
 }
 
 /** What a look at the pull request decided: review `head` as `decision` says. */

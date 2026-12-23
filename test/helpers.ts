@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Check, Config, Snapshot } from '../src/model.ts';
 
 export const HEAD = 'a'.repeat(40);
@@ -46,3 +47,9 @@ export function snap(over: Partial<Snapshot> = {}): Snapshot {
 export const held = (over: Partial<Snapshot> = {}) => snap({ draft: true, labeled: true, labeledAt: ago(10), ...over });
 
 export const reviewed = (commit: string, comments: number, minAgo = 3) => ({ commit, comments, submittedAt: ago(minAgo) });
+
+/** What GitHub's contents API answers for a regular file, its hash the one Git gives a blob (`fixtures/github-contents.json` is a real answer). */
+export const contentsOf = (content: string | Buffer) => {
+  const bytes = Buffer.from(content as string);
+  return { type: 'file', encoding: 'base64', content: bytes.toString('base64'), sha: createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') };
+};
