@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import type { Api, Response } from '../src/github.ts';
-import { changedSheet, changedSince, discussionSheet, discussionsOf, everyone, isNew, previousVersion, writersOf, type RawThread } from '../src/history.ts';
+import { changedSheet, changedSince, discussionSheet, discussionsOf, everyone, isNew, previousVersion, shows, writersOf, type RawThread } from '../src/history.ts';
 import { ASKED_MARK, leftLine, LOVABLE_MARK, type Left } from '../src/model.ts';
 import { contentsOf } from './helpers.ts';
 
@@ -24,7 +24,13 @@ class FakePull implements Api {
   permissions: Record<string, string> = {};
   /** The page of reviews GitHub refuses. */
   refusedPage = 0;
+  /** The one it does not answer for. */
+  silentPage = 0;
+  /** How it fails to give the older comments of a thread: no answer, or a thread that is gone. */
+  olderFails: 'silent' | 'gone' | null = null;
   readonly asked: string[] = [];
+  /** The GraphQL queries it answered. */
+  queries = 0;
   constructor(reviews: Listed[], pages: RawThread[][] = []) {
     this.reviews = reviews;
     this.pages = pages;
@@ -44,14 +50,27 @@ class FakePull implements Api {
     if (login) return login in this.permissions ? { status: 200, data: { permission: this.permissions[login] } as T } : { status: 404, data: null as T };
     const page = Number(/^\/pulls\/9\/reviews\?per_page=100&page=(\d+)$/.exec(path)?.[1]);
     if (!page) throw new Error(`unexpected ${path}`);
+    if (page === this.silentPage) throw new Error('GitHub 429');
     if (page === this.refusedPage) return { status: 422, data: null as T };
     return { status: 200, data: this.reviews.slice(100 * (page - 1), 100 * page) as T };
   }
   async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+    this.queries++;
+    // As GitHub, only what the query selects.
+    const last = Number(/\blatest:\s*comments\(\s*last:\s*(\d+)/.exec(query)?.[1]);
+    if (!last) throw new Error('the answers of the threads are not asked for');
+    const latest = ({ latest: { nodes } }: RawThread, end = nodes.length) => {
+      const start = Math.max(0, end - last);
+      return { nodes: nodes.slice(start, end), ...(/hasPreviousPage\s+startCursor/.test(query) ? { pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) } } : {}) };
+    };
+    if (variables['id'] ? !/\blatest:\s*comments\([^)]*\bbefore:\s*\$before\b/.test(query) : !/\breviewThreads\([^)]*\)\s*\{\s*(?:pageInfo\s*\{[^}]*\}\s*)?nodes\s*\{\s*id\b/.test(query)) throw new Error('the older comments of a thread cannot be asked for');
+    const older = this.pages.flat().find((t) => t.id === variables['id']);
+    if (older && this.olderFails === 'silent') throw new Error('GitHub 502');
+    if (older && this.olderFails === 'gone') return { node: null } as T;
+    if (older) return { node: { latest: latest(older, Number(variables['before'])) } } as T;
     const i = Number(variables['after'] ?? 0);
     const pageInfo = { hasNextPage: i + 1 < this.pages.length, endCursor: String(i + 1) };
-    const last = Number(/latest:comments\(last:(\d+)\)/.exec(query)?.[1]);
-    const nodes = (this.pages[i] ?? []).map((t) => ({ ...t, latest: { nodes: t.latest.nodes.slice(-last) } }));
+    const nodes = (this.pages[i] ?? []).map((t) => ({ ...t, latest: latest(t) }));
     return { repository: { pullRequest: { reviewThreads: { pageInfo, nodes } } } } as T;
   }
 }
@@ -76,7 +95,7 @@ describe('the version of a pull request reviewed before', () => {
     ['not one dismissed', [copilot(V1), copilot(V2, { state: 'DISMISSED' })], V1],
     ['not a review the relay stopped halfway', [ours(V1, { body: '### Relecture Lovable interrompue\n' })], null],
     ['not our mark in a stranger’s review', [ours(V1), ours(V2, stranger)], V1],
-    ['not our mark for another version than the one reviewed', [ours(V1), ours(V2, { commit_id: V1 })], V1],
+    ['not our mark for another version than the one reviewed', [ours(V2, { commit_id: V1 })], null],
     ['not a person’s review', [{ ...stranger, state: 'APPROVED', commit_id: V1, body: 'LGTM' }], null],
   ];
   for (const [name, reviews, expected] of cases) {
@@ -110,11 +129,12 @@ describe('the version of a pull request reviewed before', () => {
     const { nodes } = JSON.parse(readFileSync(new URL('./fixtures/garmlink-77-gate-reviews.json', import.meta.url), 'utf8')) as { nodes: { body: string }[] };
     const body = nodes.map((n) => n.body).find((b) => b.includes('Files not reviewed'));
     assert.deepEqual(await leftOf([copilot(V1, { body })], 'pnpm-lock.yaml', 'src/a.ts'), [true, false]);
-    const said = (text: string) => leftOf([copilot(V1, { body: (body ?? '').replace(/Files not reviewed[\s\S]*?(?=<\/details>)/, text) })], 'pnpm-lock.yaml', 'src/a.ts');
-    assert.deepEqual(await said('Files not reviewed (2)</summary>\n\n- **pnpm-lock.yaml**: Generated file\n- **src/b.ts**: Too large\n'), [true, false]);
+    const said = (text: string) => leftOf([copilot(V1, { body: (body ?? '').replace(/Files not reviewed[\s\S]*?(?=<\/details>)/, text) })], 'pnpm-lock.yaml', 'src/b.ts', 'src/a.ts');
+    assert.deepEqual(await said('Files not reviewed (2)</summary>\n\n- **pnpm-lock.yaml**: Generated file\n- **src/b.ts**: Too large\n'), [true, true, false]);
+    assert.deepEqual(await said('Files not reviewed (1)</summary>\n\n* **`src/a.ts`**: Too large\n'), [false, false, true], 'its path written as code');
     // One it counts and does not name, in a form this gate reads, may be any of them.
-    assert.deepEqual(await said('Files not reviewed (2)</summary>\n\n* **pnpm-lock.yaml**: Generated file\n* src/a.ts, too large\n'), [true, true]);
-    assert.deepEqual(await said('Files not reviewed</summary>\n\n| src/a.ts | Too large |\n'), [true, true]);
+    assert.deepEqual(await said('Files not reviewed (2)</summary>\n\n* **pnpm-lock.yaml**: Generated file\n* src/a.ts, too large\n'), [true, true, true]);
+    assert.deepEqual(await said('Files not reviewed</summary>\n\n| src/a.ts | Too large |\n'), [true, true, true]);
   });
 
   it('names the files of a finding none of its reviews settled, even where Copilot read them', async () => {
@@ -139,9 +159,14 @@ describe('the version of a pull request reviewed before', () => {
     assert.deepEqual(await leftOf([ours(V1, { body: said(V1, { unread: many }) }), copilot(V1)], 'src/a.ts'), [false], 'Copilot read what it left');
     const cut = new FakePull([...Array.from({ length: 100 }, () => copilot(V1)), copilot(V2)]);
     assert.equal((await before(cut))?.head, V2, 'the second page names the newest one');
-    cut.refusedPage = 2;
-    const version = await before(cut);
-    assert.deepEqual([version?.head, version?.left('src/a.ts')], [V1, true]);
+    for (const page of ['refusedPage', 'silentPage'] as const) {
+      const part = new FakePull(cut.reviews);
+      part[page] = 2;
+      const logs: string[] = [];
+      const version = await previousVersion(part, 9, HEAD, writersOf(part), (line) => logs.push(line));
+      assert.deepEqual([version?.head, version?.left('src/a.ts')], [V1, true], page);
+      assert.match(logs.join('\n'), page === 'silentPage' ? /lues en partie \(GitHub 429\)/ : /lues en partie \(page 2 : 422\)/);
+    }
   });
 });
 
@@ -194,10 +219,10 @@ describe('the discussions of a pull request', () => {
   const bot = { login: 'lovable-reviewer', type: 'Bot' };
   const owner = { login: 'svassaux', association: 'OWNER' };
   const passer = { login: 'someone' };
-  const thread = (path: string, comments: ReturnType<typeof comment>[], isResolved = true): RawThread => ({ isResolved, path, line: null, originalLine: 12, diffSide: 'RIGHT', opening: { nodes: comments.slice(0, 1) }, latest: { nodes: comments } });
+  const thread = (path: string, comments: ReturnType<typeof comment>[], isResolved = true): RawThread => ({ id: `thread ${++id}`, isResolved, path, line: null, originalLine: 12, diffSide: 'RIGHT', opening: { nodes: comments.slice(0, 1) }, latest: { nodes: comments, pageInfo: { hasPreviousPage: false, startCursor: null } } });
   const discussions = (pages: RawThread[][], isPrivate = false) => {
     const gh = new FakePull([], pages);
-    return discussionsOf(gh, 9, isPrivate ? everyone : writersOf(gh));
+    return discussionsOf(gh, 9, isPrivate ? everyone : writersOf(gh), () => undefined);
   };
 
   it('are read on every page, each with its last answers, a stranger’s words left out of a public repository', async () => {
@@ -223,6 +248,33 @@ describe('the discussions of a pull request', () => {
     assert.deepEqual(kept?.said, [{ by: 'someone (from outside)', text: 'No limit' }, { by: 'svassaux', text: 'Intended: the caller bounds it' }]);
   });
 
+  it('keep a decision however many strangers write after it, without reading a thread to its start for ever', async () => {
+    const crowd = (n: number) => Array.from({ length: n }, () => comment('Me too', passer));
+    const decided = comment('Intended: the caller bounds it', owner);
+    const read = async (...comments: ReturnType<typeof comment>[]) => {
+      const gh = new FakePull([], [[thread('src/a.ts', [comment('No limit', bot), ...comments])]]);
+      const [only] = await discussionsOf(gh, 9, writersOf(gh), () => undefined);
+      return { said: only?.said.slice(1).map((s) => s.text), queries: gh.queries };
+    };
+    assert.deepEqual(await read(comment('Why?', bot), decided, ...crowd(150)), { said: ['Why?', decided.body], queries: 2 });
+    const noted = comment('Noted', owner);
+    assert.deepEqual(await read(comment('Why?', bot), decided, ...crowd(150), noted), { said: ['Why?', decided.body, noted.body], queries: 2 }, 'in the order they were written');
+    const last = ['Why?', 'Because', 'Noted'].map((text) => comment(text, owner));
+    assert.deepEqual(await read(...crowd(150), ...last), { said: last.map((c) => c.body), queries: 1 }, 'enough answers in the last page');
+    assert.deepEqual(await read(decided, ...crowd(250)), { said: [decided.body], queries: 3 });
+    assert.deepEqual(await read(decided, ...crowd(3_000)), { said: [], queries: 10 });
+
+    // An outage on the older comments of one thread costs neither its last answers nor the other threads.
+    for (const [olderFails, reason] of [['silent', 'GitHub 502'], ['gone', 'page absente']] as const) {
+      const gh = new FakePull([], [[thread('src/a.ts', [comment('No limit', bot), decided, ...crowd(150), noted]), thread('src/b.ts', [comment('The lock leaks', bot), decided])]]);
+      gh.olderFails = olderFails;
+      const log: string[] = [];
+      const all = await discussionsOf(gh, 9, writersOf(gh), (line) => log.push(line));
+      assert.deepEqual(all.map((d) => d.said.slice(1).map((s) => s.text)), [[noted.body], [decided.body]]);
+      assert.match(log.join('\n'), new RegExp(`^[^\\n]*anciens commentaires[^\\n]*${reason}[^\\n]*$`));
+    }
+  });
+
   it('give no line of this version for a thread on a line the pull request removes', async () => {
     const all = await discussions([[{ ...thread('src/a.ts', [comment('Why remove it?', bot)], false), line: 7, originalLine: 7, diffSide: 'LEFT' }]]);
     assert.match(discussionSheet(all, new Set(), 5_000).text, /^\[1\] src\/a\.ts \(line 7 of an older version\) · open/m);
@@ -233,6 +285,7 @@ describe('the discussions of a pull request', () => {
     const { text } = discussionSheet(all, new Set(), 5_000);
     for (const said of ['svassaux: Intended: the caller bounds it.', 'lovable-reviewer: Noted', 'svassaux: Thanks']) assert.ok(text.includes(said), said);
     assert.ok(text.length < 500);
+    assert.match(discussionSheet(all, new Set(), 500).text, /svassaux: Intended: the caller bounds it\./);
   });
 
   it('leave no room to the threads only strangers wrote in before every other has its own', async () => {
@@ -251,6 +304,12 @@ describe('the discussions of a pull request', () => {
     assert.ok(text.length <= 5_000 && shown.size > 5);
     assert.deepEqual([...shown].slice(0, 3), [60, 58, 56]);
     assert.deepEqual([...text.matchAll(/^\[(\d+)\]/gm)].map((m) => Number(m[1])), [...shown]);
+  });
+
+  it('send their reader to the files they sit on or name, and to no file whose name only starts the same', async () => {
+    const [d] = await discussions([[thread('src/own.ts', [comment('Same cause: `src/a:b.ts:42`, `src/c.ts` and `src/d.ts:3-9`', bot)])]]);
+    const named = ['src/own.ts', 'src/a:b.ts', 'src/c.ts', 'src/d.ts', 'src/a', 'src/c', 'c.ts'].filter((path) => shows(d!, path));
+    assert.deepEqual(named, ['src/own.ts', 'src/a:b.ts', 'src/c.ts', 'src/d.ts']);
   });
 
   it('cannot be forged by the name of a file, which may hold a line break', async () => {

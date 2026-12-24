@@ -154,17 +154,26 @@ export async function readText(gh: Api, path: string, ref: string): Promise<stri
   return (await readFile(gh, path, ref))?.text ?? null;
 }
 
-/** Every page of a REST list (`path` without a query), 30 pages at most; `complete` false when a page failed or the 30 were full. */
-export async function listAll<T>(gh: Api, path: string): Promise<{ items: T[]; complete: boolean }> {
+/**
+ * Every page of a REST list (`path` without a query), 30 pages at most. `missing`: why the list is not whole, null
+ * when it is. An outage on a page after the first keeps the pages read before it; one on the first throws.
+ */
+export async function listAll<T>(gh: Api, path: string): Promise<{ items: T[]; missing: string | null }> {
   const items: T[] = [];
   for (let page = 1; page <= 30; page++) {
-    const r = await gh.rest<T[] | null>('GET', `${path}?per_page=100&page=${page}`);
-    if (r.status !== 200) return { items, complete: false };
+    let r: Response<T[] | null>;
+    try {
+      r = await gh.rest<T[] | null>('GET', `${path}?per_page=100&page=${page}`);
+    } catch (error) {
+      if (page === 1) throw error;
+      return { items, missing: error instanceof Error ? error.message : String(error) };
+    }
+    if (r.status !== 200) return { items, missing: `page ${page} : ${r.status}` };
     const list = r.data ?? [];
     items.push(...list);
-    if (list.length < 100) return { items, complete: true };
+    if (list.length < 100) return { items, missing: null };
   }
-  return { items, complete: false };
+  return { items, missing: 'limite de 30 pages atteinte' };
 }
 
 /** Whether a login can write to the repository. */

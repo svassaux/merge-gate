@@ -115,6 +115,12 @@ describe('the lines changed between two versions of a file', () => {
     return copy.join('\n');
   };
 
+  /** The lines of a text, whose final newline ends the last one and opens no other. */
+  const linesOf = (text: string) => {
+    const all = text.split('\n');
+    return all.at(-1) === '' ? all.slice(0, -1) : all;
+  };
+
   it('leave out only lines the earlier version holds, in the same order, whatever the edit', () => {
     // What a thread rests on: a changed line taken for a read one would silence a defect the push brought.
     const versions: [string, string, string][] = [
@@ -125,12 +131,14 @@ describe('the lines changed between two versions of a file', () => {
       ['repeated lines around an edit', 'a\n}\n}\nb\n}\n}', 'a\n}\nnew\n}\nb\n}\n}\n}'],
       ['nothing in common', 'a\nb\nc', 'd\ne'],
       ['emptied', real.content, ''],
+      ['emptied of a text without a blank line', 'a\nb\nc', ''],
+      ['a repeated line added beside an edit', '}\n}\n}\nend A', '}\n}\n}\n}\nend B'],
       ['written', '', real.content],
     ];
     for (const [name, before, after] of versions) {
       const changed = changedLines(before, after);
-      const kept = after.split('\n').filter((_, i) => !changed.has(i + 1));
-      const old = before.split('\n');
+      const kept = linesOf(after).filter((_, i) => !changed.has(i + 1));
+      const old = linesOf(before);
       let at = 0;
       for (const line of kept) {
         at = old.indexOf(line, at) + 1;
@@ -146,6 +154,7 @@ describe('the lines changed between two versions of a file', () => {
     const nested = (apart: string) => Array.from({ length: 12_000 }, (_, k) => [`${k + 1}\n`, `${k}\n`, apart]).flat();
     const [before, after] = [nested('a\n'), nested('b\n')];
     const changed = changedLines(before.join(''), after.join(''));
+    assert.deepEqual([1, 2, 3, 4, 5, 6].map((line) => changed.has(line)), [false, false, true, false, false, true], 'the first pair is found, and one inside it');
     let at = 0;
     for (const line of after.filter((_, i) => !changed.has(i + 1))) {
       at = before.indexOf(line, at) + 1;
@@ -160,6 +169,17 @@ describe('the lines changed between two versions of a file', () => {
     assert.deepEqual([...changedLines(run(12), run(11))].sort((x, y) => x - y), Array.from({ length: 13 }, (_, i) => i + 1));
     // A block of two lines slides by two.
     assert.deepEqual([...changedLines('x\na\nb\na\nb\ny', 'x\na\nb\na\nb\na\nb\ny')].sort((x, y) => x - y), [2, 3, 4, 5, 6, 7]);
+  });
+
+  it('hold them whatever else changed right beside the run', () => {
+    const same = (n: number) => Array.from({ length: n }, () => '  - same');
+    const all = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+    const between = (before: string[], after: string[]) => [...changedLines(`${before.join('\n')}\n`, `${after.join('\n')}\n`)].sort((x, y) => x - y);
+    assert.deepEqual(between([...same(8), 'end A'], [...same(9), 'end B']), all(10), 'one added, the line after edited');
+    assert.deepEqual(between(['start A', ...same(8)], ['start B', ...same(9)]), all(10), 'the line before');
+    assert.deepEqual(between([...same(9), 'end A'], [...same(8), 'end B']), all(9), 'one removed');
+    assert.deepEqual(between(['start A', ...same(9)], ['start B', ...same(8)]), all(9));
+    assert.deepEqual(between([...same(8), 'end A'], [...same(8), 'end B']), [9], 'the run itself was left alone');
   });
 
   it('are the edited lines and no other, and the two sides of a removal', () => {
