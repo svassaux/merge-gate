@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer, type Server } from 'node:net';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { GitHub, HttpError } from '../src/github.ts';
+import { GitHub, HttpError, readFile, type Api } from '../src/github.ts';
+import { contentsOf } from './helpers.ts';
 
 /** What a network failure looks like to fetch, at each point of a request. */
 const failures: Record<string, () => Server> = {
@@ -37,4 +39,20 @@ describe('the GitHub client', () => {
       }
     });
   }
+});
+
+describe('a file read from GitHub', () => {
+  const real = JSON.parse(readFileSync(new URL('./fixtures/github-contents.json', import.meta.url), 'utf8')) as Record<'link' | 'file', { content: string }>;
+  const read = (data: unknown) => readFile({ repoPath: (path: string) => path, rest: async () => ({ status: 200, data }) } as unknown as Api, 'a', 'main');
+
+  it('is known for what Git holds there, unless it is a symbolic link, given as its target, or not UTF-8', async () => {
+    const [file, link] = [await read(real.file), await read(real.link)];
+    assert.match(file?.text ?? '', /^CONFIG_/m);
+    assert.deepEqual([file?.exact, link?.exact], [true, false]);
+    assert.equal(link?.text, file?.text, 'its text does not tell a link from a file');
+    const latin = await read(contentsOf(Buffer.from('caf\xe9', 'latin1')));
+    assert.deepEqual([latin?.text, latin?.exact], ['caf\ufffd', false]);
+    assert.deepEqual(await read(contentsOf('')), { text: '', exact: true });
+    assert.equal(await read(contentsOf('a\0b')), null, 'binary');
+  });
 });

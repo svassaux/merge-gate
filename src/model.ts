@@ -57,16 +57,70 @@ export function unreadList(body: string): { paths: string[]; cut: boolean } {
   return { paths, cut: false };
 }
 
+/** What a review of ours leaves to the review of the next version. A list is null when its files are too many to name: any file may be one of them. */
+export interface Left {
+  /** The files no model read, and those whose diff GitHub did not give. */
+  unread: readonly string[] | null;
+  /** The files of a finding that got no thread for want of a verdict, of room under the cap, or of GitHub's agreement. */
+  unsettled: readonly string[] | null;
+}
+
+const LEFT_OPEN = '<!-- merge-gate:left ';
+/** Characters each of the two lists takes at most. */
+const LEFT_MAX = 4_000;
+
+/**
+ * `left` as a line no reader sees, the second of a review's body, right under its mark. It is read there and
+ * nowhere else, so nothing a finding or a path holds passes for it.
+ */
+export function leftLine(left: Left): string {
+  const json = (value: unknown) => JSON.stringify(value).replace(/[<>\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const list = (paths: Left['unread']) => {
+    const text = json(paths);
+    return text.length <= LEFT_MAX ? text : 'null';
+  };
+  return `${LEFT_OPEN}{"unread":${list(left.unread)},"unsettled":${list(left.unsettled)}} -->`;
+}
+
+/** What `leftLine` wrote in a review's body; null when it holds no such line, as a review of an older gate. */
+export function leftOf(body: string): Left | null {
+  const line = body.split(/\r?\n/, 2)[1] ?? '';
+  if (!line.startsWith(LEFT_OPEN) || !line.endsWith(' -->')) return null;
+  const isList = (value: unknown) => value === null || (Array.isArray(value) && value.every((path) => typeof path === 'string'));
+  try {
+    const left = JSON.parse(line.slice(LEFT_OPEN.length, -' -->'.length)) as Left | null;
+    return left && isList(left.unread) && isList(left.unsettled) ? left : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Git allows a line break in a path: written as it is, it would break its item in two. */
 const LINE_BREAK = /[\n\r\u2028\u2029]/;
+
+/** How much of `total` each size gets, `most` at most: what the small ones leave goes to the others. */
+export function shares(sizes: readonly number[], total: number, most: number): number[] {
+  const out = sizes.map(() => 0);
+  let left = total;
+  const shortest = [...sizes.keys()].sort((a, b) => (sizes[a] as number) - (sizes[b] as number));
+  for (const [k, i] of shortest.entries()) {
+    const room = Math.min(sizes[i] as number, most, Math.floor(left / (shortest.length - k)));
+    out[i] = room;
+    left -= room;
+  }
+  return out;
+}
+
+/** A path on one line whatever it holds: as it is, or as a JSON string, its line breaks escaped. */
+export const oneLine = (path: string): string =>
+  LINE_BREAK.test(path) ? JSON.stringify(path).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') : path;
 
 /**
  * One item of the list under UNREAD_HEADING: the path between backticks, as it is; one holding a line break
  * as a JSON string, its breaks escaped, which no path between backticks reads as.
  */
 export function unreadItem(path: string): string {
-  if (!LINE_BREAK.test(path)) return `- \`${path}\``;
-  return `- ${JSON.stringify(path).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}`;
+  return LINE_BREAK.test(path) ? `- ${oneLine(path)}` : `- \`${path}\``;
 }
 
 /** The path of an item `unreadItem` wrote as a JSON string, or undefined when the line is not one. */

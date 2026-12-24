@@ -1,6 +1,7 @@
 import { anchor, annotate, comparePaths, numbered, pack, reviewable, weight, type Annotated, type FileDiff, type Unit } from './diff.ts';
-import type { Api } from './github.ts';
-import { ASKED_MARK, COPILOT_LOGIN, LIST_CUT, LOVABLE_MARK, UNREAD_HEADING, unreadItem, type LovableFailure } from './model.ts';
+import { each, listAll, readFile, readText, type Api } from './github.ts';
+import { COPILOT_NAMES, changedSheet, changedSince, discussionSheet, everyone, isNew, pastOf, previousVersion, writersOf, type Past, type Since } from './history.ts';
+import { ASKED_MARK, leftLine, LIST_CUT, LOVABLE_MARK, shares, UNREAD_HEADING, unreadItem, type LovableFailure } from './model.ts';
 import { ASK_LABEL } from './reviewer.ts';
 import {
   COMPARE_SCHEMA,
@@ -13,11 +14,17 @@ import {
   finderPrompt,
   FINDINGS_FACTS_SCHEMA,
   FINDINGS_SCHEMA,
+  GROUP_SYSTEM,
+  groupPrompt,
+  GROUPS_SCHEMA,
+  VERDICTS_LATER_SCHEMA,
   VERDICTS_SCHEMA,
+  VERIFIER_LATER_SYSTEM,
   VERIFIER_SYSTEM,
   verifierPrompt,
   type CandidateText,
   type ChunkText,
+  type EarlierText,
   type PullRequestText,
   type Severity,
 } from './prompts.ts';
@@ -32,6 +39,12 @@ import { RelayError, type Effort, type JsonAnswer, type Relay, type RelayFailure
  * what each defines, assumes or promises; and every candidate is checked against the code by a verifier
  * before it becomes a thread — an important one time left unjudged still gets its thread, said
  * unverified. What a model cites is anchored on a line GitHub accepts, or goes into the review's body.
+ *
+ * From the second reviewed version of a pull request on, the review knows the ones before it (`history.ts`): the
+ * models read what was already discussed and which lines changed; a thread opens on the changed lines, or for an
+ * important defect no thread raised yet, the rest goes into the body; and one defect seen from several places
+ * gets one thread, or none when a thread still open raises it. A first review does none of this. Each review
+ * leaves to the next, in a line of its body no reader sees, the files it did not read or settle (`leftLine`).
  */
 
 export interface ModelSpec {
@@ -123,6 +136,11 @@ const GUIDANCE_FILES = ['.github/copilot-instructions.md', 'AGENTS.md', 'CLAUDE.
 const GUIDANCE_MAX = 12_000;
 /** A file longer than this goes without its content. */
 const CONTENT_MAX = 150_000;
+/** Characters of earlier discussions a search call gets, and a verification call, which judges against them. */
+const SEARCH_SHEET = 6_000;
+const VERIFY_SHEET = 16_000;
+/** Characters of the list of lines changed since the version before, in any call. */
+const CHANGED_SHEET = 8_000;
 /** `GET /pulls/{n}/files` lists 3,000 files at most, 100 a page. */
 const FILE_PAGES = 30;
 
@@ -162,17 +180,32 @@ interface Place {
   line: number;
 }
 
+const keyOf = (p: Place) => `${p.path}:${p.line}`;
+
+/** A place with what was found there; the other side of a finding has no words of its own. */
+type Named = Place & { title?: string };
+
 interface Candidate extends Finding {
   id: number;
   by: string;
   /** The other side, when the finding is a disagreement between two places. */
   other?: Place;
+  /** What its duplicates left it (`Final`). */
+  known?: string;
+  open?: string;
+  also?: Named[];
 }
 
 export interface Final extends Finding {
   by: string;
   verified: boolean;
   other?: Place;
+  /** The resolved thread that already raised it, whose answer did not settle it. */
+  known?: string;
+  /** The thread still open that already raises it. */
+  open?: string;
+  /** The other places of the same defect, which this one speaks for: its duplicates, and what was grouped with it. */
+  also?: Named[];
 }
 
 /** What a part defines, assumes or promises that another part must agree with, as its first reader noted it. */
@@ -192,34 +225,18 @@ interface Reviewed {
 
 interface Gathered {
   text: PullRequestText;
+  /** What the reviews of the versions before leave to this one; null on a first review. */
+  past: Past | null;
   reviewed: Reviewed[];
   units: Unit[];
   skipped: string[];
+  /** Among them, the files to read whose diff GitHub did not give. */
+  unshown: string[];
 }
 
-/** A text file at `ref`, or null: absent, binary, or over the contents API's 1 MB. */
-export async function readText(gh: Api, path: string, ref: string): Promise<string | null> {
-  const encoded = path.split('/').map(encodeURIComponent).join('/');
-  const res = await gh.rest<{ type?: string; encoding?: string; content?: string } | null>('GET', gh.repoPath(`/contents/${encoded}?ref=${ref}`));
-  if (res.status !== 200 || res.data?.type !== 'file' || res.data.encoding !== 'base64' || !res.data.content) return null;
-  const text = Buffer.from(res.data.content, 'base64').toString('utf8');
-  return text.includes('\u0000') ? null : text;
-}
-
-/** Runs `work` over `items`, `n` at a time. */
-async function each<T>(items: readonly T[], n: number, work: (item: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const item = items[next++] as T;
-      await work(item);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
-}
-
-async function gather(gh: Api, number: number, head: string): Promise<Gathered | null> {
-  const pr = await gh.rest<{ title?: string; body?: string | null; head?: { sha?: string }; changed_files?: number } | null>(
+/** What the review of `head` reads; `inScope` says which files it compares with the version reviewed before. */
+async function gather(gh: Api, number: number, head: string, inScope: (path: string) => boolean, log: (line: string) => void): Promise<Gathered | null> {
+  const pr = await gh.rest<{ title?: string; body?: string | null; head?: { sha?: string }; base?: { repo?: { private?: boolean } | null }; changed_files?: number } | null>(
     'GET',
     gh.repoPath(`/pulls/${number}`),
   );
@@ -243,17 +260,22 @@ async function gather(gh: Api, number: number, head: string): Promise<Gathered |
   if (typeof expected === 'number' && files.length < expected) throw new Error(`liste des fichiers incomplète (${files.length} sur ${expected})`);
   const kept = files.filter(reviewable);
   const skipped = files.filter((f) => !reviewable(f)).map((f) => f.path);
+  const unshown = files.filter((f) => !f.patch && reviewable({ ...f, patch: '@@' })).map((f) => f.path);
+  const reviewed = kept.map((f) => ({ path: f.path, ann: annotate(f.patch ?? '') }));
+  const writes = writersOf(gh);
+  const previous = await previousVersion(gh, number, head, writes, log);
+  const since = new Map<string, Since>();
   const contents = new Map<string, string | null>();
-  await each(kept, 6, async (f) => {
-    const text = await readText(gh, f.path, head);
-    contents.set(f.path, text !== null && text.length <= CONTENT_MAX ? numbered(text) : null);
+  await each(reviewed, 6, async (r) => {
+    const now = await readFile(gh, r.path, head);
+    contents.set(r.path, now && now.text.length <= CONTENT_MAX ? numbered(now.text) : null);
+    if (previous && inScope(r.path)) since.set(r.path, await changedSince(gh, previous, r.path, now, log));
   });
   const guidance: string[] = [];
   for (const path of GUIDANCE_FILES) {
     const text = await readText(gh, path, head);
     if (text?.trim()) guidance.push(`--- ${path}${text.length > GUIDANCE_MAX ? ' (cut)' : ''} ---\n${text.slice(0, GUIDANCE_MAX)}`);
   }
-  const reviewed = kept.map((f) => ({ path: f.path, ann: annotate(f.patch ?? '') }));
   return {
     text: {
       repository: `${gh.owner}/${gh.repo}`,
@@ -262,9 +284,11 @@ async function gather(gh: Api, number: number, head: string): Promise<Gathered |
       guidance: guidance.join('\n\n'),
       unshown: files.filter((f) => !reviewable(f)).map((f) => `${f.path} (${f.status})`),
     },
+    past: previous && (await pastOf(gh, number, previous, since, pr.data.base?.repo?.private === true ? everyone : writes, log)),
     reviewed,
     units: reviewed.map((r) => ({ path: r.path, diff: r.ann.text, content: contents.get(r.path) ?? null })),
     skipped,
+    unshown,
   };
 }
 
@@ -381,19 +405,6 @@ class Session {
   }
 }
 
-/** Every page of a REST list (`path` already holds a query), 30 pages at most; `complete` false when a page failed or the 30 were full. */
-async function listAll<T>(gh: Api, path: string): Promise<{ items: T[]; complete: boolean }> {
-  const items: T[] = [];
-  for (let page = 1; page <= 30; page++) {
-    const r = await gh.rest<T[] | null>('GET', `${path}&page=${page}`);
-    if (r.status !== 200) return { items, complete: false };
-    const list = r.data ?? [];
-    items.push(...list);
-    if (list.length < 100) return { items, complete: true };
-  }
-  return { items, complete: false };
-}
-
 /**
  * `path:line` of each thread our reviews of `head` opened, asked or standing in: their mark names the head.
  * A list GitHub serves in part leaves the lines it did not serve open to a second thread, said in the log:
@@ -402,12 +413,12 @@ async function listAll<T>(gh: Api, path: string): Promise<{ items: T[]; complete
 async function threadedLines(gh: Api, number: number, head: string, log: (line: string) => void): Promise<Set<string>> {
   const marks = [LOVABLE_MARK, ASKED_MARK].map((mark) => `${mark} head=${head} `);
   const ours = new Set<number>();
-  const reviews = await listAll<{ id?: number; body?: string | null }>(gh, gh.repoPath(`/pulls/${number}/reviews?per_page=100`));
+  const reviews = await listAll<{ id?: number; body?: string | null }>(gh, gh.repoPath(`/pulls/${number}/reviews`));
   for (const r of reviews.items) {
     if (typeof r.id === 'number' && marks.some((m) => (r.body ?? '').startsWith(m))) ours.add(r.id);
   }
   const lines = new Set<string>();
-  const comments = ours.size === 0 ? { items: [], complete: true } : await listAll<{ pull_request_review_id?: number | null; path?: string; line?: number | null }>(gh, gh.repoPath(`/pulls/${number}/comments?per_page=100`));
+  const comments = ours.size === 0 ? { items: [], complete: true } : await listAll<{ pull_request_review_id?: number | null; path?: string; line?: number | null }>(gh, gh.repoPath(`/pulls/${number}/comments`));
   for (const c of comments.items) {
     if (typeof c.pull_request_review_id === 'number' && ours.has(c.pull_request_review_id) && c.path && typeof c.line === 'number') lines.add(`${c.path}:${c.line}`);
   }
@@ -421,6 +432,8 @@ const SEVERITY_LABEL: Record<Severity, string> = { high: 'importante', medium: '
 const COMMENT_MAX = 8_000;
 const ITEM_MAX = 1_500;
 const LIST_MAX = 15_000;
+/** What a review's lists take together at most: with the line that reads `leftLine` and the prose, the body stays under GitHub's limit. */
+const LISTS_MAX = 45_000;
 /** A comment on the pull request holds 65,536 characters too: the findings a review's body cannot hold go into comments of this size. */
 const FOLLOW_MAX = 60_000;
 
@@ -513,6 +526,9 @@ async function follow(gh: Api, number: number, comments: readonly string[], log:
   return comments.length;
 }
 
+/** The places of one defect, as a comment or an item of the body names them. */
+const placesText = (places: readonly Named[]) => places.map((p) => `\`${p.path}:${p.line}\`${p.title ? ` (${p.title})` : ''}`).join(' ; ');
+
 function commentBody(f: Final): string {
   return cut(
     [
@@ -520,6 +536,8 @@ function commentBody(f: Final): string {
       '',
       f.explanation,
       ...(f.other ? ['', `**Autre côté** : \`${f.other.path}:${f.other.line}\``] : []),
+      ...(f.known ? ['', `Déjà évoqué dans [ce fil](${f.known}), sans que la réponse donnée règle ce point.`] : []),
+      ...(f.also ? ['', `**Même cause** : ${placesText(f.also)}`] : []),
       ...(f.fix ? ['', `**Correctif proposé** : ${f.fix}`] : []),
       '',
       `<sub>Relecture Lovable · ${f.by}${f.category ? ` · ${f.category}` : ''}</sub>`,
@@ -528,9 +546,10 @@ function commentBody(f: Final): string {
   );
 }
 
+/** Links first, then places: a long text is cut at its end. */
 const listItem = (f: Final) =>
   cut(
-    `- \`${f.path}:${f.line}\`${f.other ? ` (et \`${f.other.path}:${f.other.line}\`)` : ''} — **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? '' : ', non vérifiée'}). ${f.explanation}${f.fix ? ` *Correctif proposé :* ${f.fix}` : ''}`,
+    `- \`${f.path}:${f.line}\`${f.other ? ` (et \`${f.other.path}:${f.other.line}\`)` : ''} — **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? '' : ', non vérifiée'}).${f.known ? ` Déjà évoqué dans [ce fil](${f.known}).` : ''}${f.open ? ` Voir [ce fil](${f.open}).` : ''}${f.also ? ` *Même cause :* ${placesText(f.also)}.` : ''} ${f.explanation}${f.fix ? ` *Correctif proposé :* ${f.fix}` : ''}`,
     ITEM_MAX,
   );
 
@@ -556,6 +575,22 @@ async function post(gh: Api, number: number, head: string, threads: Thread[], bo
     if (res.status !== 422) throw new Error(`POST /pulls/${number}/reviews: ${res.status}`);
   }
   throw new Error(`POST /pulls/${number}/reviews: 422`);
+}
+
+/** The findings that describe one defect, grouped by the deep model, each group in the order of `list`; none when it does not answer: each keeps its own thread. Two groups that share a finding are one. */
+async function groupsOf(session: Session, list: readonly Final[], deadline: number): Promise<Final[][]> {
+  const texts = list.map(({ path, line, severity, title, explanation, fix, other }, i) => ({ id: i + 1, path, line, severity, title, explanation, fix, ...(other ? { other: `${other.path}:${other.line}` } : {}) }));
+  const a = await session.ask<{ groups?: unknown } | null>(WHOLE, 'regroupement', GROUP_SYSTEM, groupPrompt(texts), GROUPS_SCHEMA, deadline);
+  const groups = a?.value?.groups;
+  if (!Array.isArray(groups)) return [];
+  const groupOf = new Map<number, Set<number>>();
+  for (const raw of groups as unknown[]) {
+    const ids = (raw as { ids?: unknown } | null)?.ids;
+    const members = Array.isArray(ids) ? ids.map((id) => Number(id) - 1).filter((i) => i in list) : [];
+    const joined = new Set(members.flatMap((i) => [i, ...(groupOf.get(i) ?? [])]));
+    for (const i of joined) groupOf.set(i, joined);
+  }
+  return [...new Set(groupOf.values())].filter((group) => group.size > 1).map((group) => [...group].sort((x, y) => x - y).map((i) => list[i] as Final));
 }
 
 /** The other side a comparer gave a finding, when it names one. */
@@ -670,18 +705,30 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   /** A phase's deadline: a round of `limits.call` per `concurrency` calls from `from`, at least `least` from the start, never past `cap`. */
   const budget = (from: number, calls: number, least: number, cap: number) =>
     Math.min(cap, Math.max(t0 + least, from + Math.ceil(calls / limits.concurrency) * limits.call));
-  const g = await gather(gh, input.number, input.head);
-  if (!g) return { kind: 'moved' };
-
   // A continuation reads the files an earlier review left unread and nothing else; the models still see the
   // names of all the pull request's files.
   const scope = input.only ? new Set(input.only) : null;
   const after = input.after;
   const inScope = (path: string) => !scope || scope.has(path) || (after !== undefined && comparePaths(path, after) > 0);
+  const g = await gather(gh, input.number, input.head, inScope, log);
+  if (!g) return { kind: 'moved' };
+  const { past } = g;
   const targets = g.reviewed.filter((r) => inScope(r.path));
   const chunks = pack(g.units.filter((u) => inScope(u.path)), limits.chunk);
   const allFiles = g.reviewed.map((r) => r.path);
-  const chunkTexts: ChunkText[] = chunks.map((units, i) => ({ part: `part ${i + 1} of ${chunks.length}`, allFiles, files: units }));
+  const sinceOf = (path: string) => past?.since.get(path) ?? 'all';
+  /** What a call on `paths` is told of the versions before, with the numbers of the discussions it reads; null on a first review. */
+  const earlier = (paths: ReadonlySet<string>, max: number): { text: EarlierText; shown: ReadonlySet<number> } | null => {
+    if (!past) return null;
+    const { text, shown } = discussionSheet(past.discussions, paths, max);
+    return { text: { head: past.head.slice(0, 7), changed: changedSheet([...paths].map((path) => [path, sinceOf(path)]), CHANGED_SHEET), discussions: text }, shown };
+  };
+  const told = (paths: ReadonlySet<string>) => {
+    const e = earlier(paths, SEARCH_SHEET);
+    return e ? { earlier: e.text } : {};
+  };
+  const pathsOf = (units: readonly { path: string }[]) => new Set(units.map((u) => u.path));
+  const chunkTexts: ChunkText[] = chunks.map((units, i) => ({ part: `part ${i + 1} of ${chunks.length}`, allFiles, files: units, ...told(pathsOf(units)) }));
   const session = new Session(relay, clock, log, limits.concurrency);
   const cross = !scope && g.reviewed.length > 1;
   // The parts are compared on what each defines, assumes or promises: its first reader notes it with its
@@ -789,7 +836,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       crossCut = { percent: Math.max(1, Math.floor((100 * shown) / total)), per };
     }
     const diffs = g.reviewed.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}\n[… cut]` : r.ann.text }));
-    const call = find(WHOLE, 'transversal', CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs), null, depthBy);
+    const call = find(WHOLE, 'transversal', CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs, told(new Set(allFiles)).earlier), null, depthBy);
     depth.push(async () => {
       crossAnswered = await call();
     });
@@ -850,6 +897,12 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   const finals: Final[] = [];
   const unverified: Candidate[] = [];
   let rejected = 0;
+  /** Among them, those a thread of the pull request settled. */
+  let settled = 0;
+  /** The findings kept, by their candidate's id; the candidates rejected as another's duplicate, with that one's id and the thread that raises them; the ids of those rejected otherwise. */
+  const keptOf = new Map<number, Final>();
+  const duplicates: { of: number; c: Candidate; seen: Pick<Final, 'open' | 'known'> }[] = [];
+  const refused = new Set<number>();
   const batches: { text: ChunkText; task: string; list: Candidate[]; judged: boolean }[] = [];
   for (const [i, list] of [...byChunk.entries()].sort((a, b) => a[0] - b[0])) {
     // Sorted by place, so that duplicates of one defect land in the same batch and the verifier merges them.
@@ -886,12 +939,13 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   session.fresh();
   const verify = (b: (typeof batches)[number]) => async () => {
     const texts: CandidateText[] = b.list.map(({ by: _, other, ...c }) => (other ? { ...c, other: `${other.path}:${other.line}` } : c));
-    const user = verifierPrompt(g.text, b.text, texts);
+    const before = earlier(pathsOf(b.text.files), VERIFY_SHEET);
+    const user = verifierPrompt(g.text, before ? { ...b.text, earlier: before.text } : b.text, texts);
     const deadline = verifyBy;
     const task = b.task;
     // An answer off the schema judged nothing: the other family is asked, as after a failed call.
     const listed = (spec: ModelSpec) =>
-      session.ask<{ verdicts?: unknown[] } | null>(spec, task, VERIFIER_SYSTEM, user, VERDICTS_SCHEMA, deadline).then((a) => {
+      session.ask<{ verdicts?: unknown[] } | null>(spec, task, before ? VERIFIER_LATER_SYSTEM : VERIFIER_SYSTEM, user, before ? VERDICTS_LATER_SCHEMA : VERDICTS_SCHEMA, deadline).then((a) => {
         const list = a?.value?.verdicts;
         return Array.isArray(list) ? list : null;
       });
@@ -907,18 +961,57 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     // is a guess, and the finding stays where its finder put it, in a file of this call.
     const shown = new Set(b.text.files.map((u) => u.path));
     for (const c of b.list) {
-      const v = verdicts.get(c.id) as { keep?: unknown } | undefined;
+      const v = verdicts.get(c.id) as { keep?: unknown; reason?: unknown; discussion?: unknown; settled?: unknown } | undefined;
       const kept = v?.keep === true ? asFinding(v) : null;
       const f = kept && !shown.has(kept.path) ? { ...kept, path: c.path, line: c.line } : kept;
-      if (f) finals.push({ ...f, by: c.by, verified: true, ...(c.other ? { other: c.other } : {}) });
+      const raised = before?.shown.has(Number(v?.discussion)) ? past?.discussions.find((d) => d.n === Number(v?.discussion)) : undefined;
+      const answered = raised !== undefined && raised.said.length > 1;
+      // A thread resolved without an answer that counts did not deal with it: anyone may resolve their own pull
+      // request's. Nor does one only strangers wrote in stand in for ours: they may have opened it to resolve it.
+      const seen: Pick<Final, 'open' | 'known'> = !raised || raised.stranger ? {} : !raised.resolved ? { open: raised.url } : answered ? { known: raised.url } : {};
+      const bySettling = past !== null && v?.settled === true;
+      if (f) {
+        const final: Final = { ...f, by: c.by, verified: true, ...(c.other ? { other: c.other } : {}), ...seen };
+        finals.push(final);
+        keptOf.set(c.id, final);
+      }
       // Only a verdict that says no rejects: a candidate the verifier passed over, judged without a yes or
-      // a no, or kept without the fields a thread needs, stands unverified in its finder's words.
-      else if (v?.keep === false) rejected++;
-      else unverified.push(c);
+      // a no, or kept without the fields a thread needs, stands unverified in its finder's words. So does one
+      // it says settled by a discussion it was not shown, or in which nobody whose word counts answered, and one
+      // it does not say settled or not, when it was shown discussions.
+      else if (v?.keep === false && (bySettling ? answered : !before || v.settled === false)) {
+        rejected++;
+        if (bySettling) settled++;
+        const of = Number(/^\W*duplicate of\W*(\d+)/i.exec(String(v.reason))?.[1]);
+        // One of another call is no finding this one was given: a number it made up.
+        if (past && !bySettling && of !== c.id && Number.isInteger(of)) duplicates.push({ of: b.list.some((o) => o.id === of) ? of : 0, c, seen });
+        else refused.add(c.id);
+      } else unverified.push(c);
     }
   };
   await session.run(batches.map(verify), verifyBy);
   for (const b of batches) if (!b.judged) unverified.push(...b.list);
+  // From the second version on, a duplicate leaves its places and its thread to the finding it repeats, kept or
+  // left without a verdict: a thread cites them, and may open there when they are what changed. One that repeats
+  // nothing the verifier was given, or only its own duplicate, was not judged.
+  const next = new Map(duplicates.map(({ of, c }) => [c.id, of]));
+  for (const { of, c, seen } of duplicates) {
+    let id = of;
+    for (const met = new Set([c.id]); next.has(id) && !met.has(id); id = next.get(id) as number) met.add(id);
+    if (refused.has(id)) continue;
+    const kept = keptOf.get(id) ?? unverified.find((u) => u.id === id);
+    if (!kept) {
+      next.delete(c.id);
+      unverified.push({ ...c, ...seen });
+      rejected--;
+      continue;
+    }
+    if (seen.open) kept.open ??= seen.open;
+    if (seen.known) kept.known ??= seen.known;
+    const known = new Set([kept, ...(kept.other ? [kept.other] : []), ...(kept.also ?? [])].map(keyOf));
+    const more = [{ path: c.path, line: c.line, title: c.title }, ...(c.other ? [c.other] : [])].filter((p) => !known.has(keyOf(p)));
+    if (more.length > 0) kept.also = [...(kept.also ?? []), ...more];
+  }
   if (strays > 0) log(`  ${strays} candidate(s) sur un fichier hors du diff relu, écartée(s)`);
 
   // A review the relay stopped halfway (no credit, token refused) is not the pull request's review: what
@@ -940,31 +1033,125 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   const asFinal = ({ id: _, ...c }: Candidate): Final => ({ ...c, verified: false });
   opts.report?.({ kept: finals, unjudged: unverified.map(asFinal) });
   const unverifiedHigh = unverified.filter((c) => c.severity === 'high').map(asFinal);
-  for (const f of [...finals, ...unverifiedHigh].sort((a, b) => RANK[a.severity] - RANK[b.severity])) {
-    const a = ann.get(f.path);
-    const at = a ? anchor(f.line, a) : null;
-    if (!a || at === null || f.severity === 'low') {
-      inBody.push(f);
+  const lineOf = (p: Place): number | null => {
+    const a = ann.get(p.path);
+    return a ? anchor(p.line, a) : null;
+  };
+  /** The line a thread on `p` would go on: none past the diff, nor where a thread already sits. */
+  const freeLine = (p: Place): number | null => {
+    const line = lineOf(p);
+    return line === null || placed.has(keyOf({ path: p.path, line })) || threaded.has(keyOf({ path: p.path, line })) ? null : line;
+  };
+  const onAdded = (p: Place) => ann.get(p.path)?.added.has(p.line) ?? false;
+  /** Where a finding sits; from the second version on its other side and its duplicates' places too, as one of them may be what changed. */
+  const placesOf = (f: Final): Named[] => (past ? [f, ...(f.other ? [f.other] : []), ...(f.also ?? [])] : [f]);
+  const isNewAt = (p: Place) => !past || isNew(sinceOf(p.path), p.line);
+  /**
+   * The one finding code already read opens a thread for: an important defect no thread raised. One the verifier
+   * did not judge was compared with no thread, so it does only where no thread sits on its file.
+   */
+  const missed = (f: Final) => f.severity === 'high' && !f.known && (f.verified || !past?.discussions.some((d) => d.path === f.path && !d.stranger));
+  const placeable = [...finals, ...unverifiedHigh];
+  /** Findings a thread still open raises: said in the body, as a second thread would ask twice. */
+  const stillOpen = placeable.filter((f) => f.open);
+  const toPlace = placeable.filter((f) => !f.open).sort((a, b) => RANK[a.severity] - RANK[b.severity]);
+  let groups = toPlace.map((f) => [f]);
+  if (past) {
+    const single = toPlace.filter((f) => f.severity !== 'low');
+    const list = [...single, ...stillOpen];
+    const together = single.length > 0 && list.length > 1 ? await groupsOf(session, list, budget(clock(), 2 * limits.concurrency, 0, ceiling)) : [];
+    const first = new Map(together.map((group) => [group[0] as Final, group]));
+    const others = new Set(together.flatMap((group) => group.slice(1)));
+    groups = toPlace.filter((f) => !others.has(f)).map((f) => first.get(f) ?? [f]);
+  }
+  let merged = 0;
+  /** Findings that would have opened a thread, had another not held the line. */
+  const crowded: Final[] = [];
+  /** Findings on code the version before already had: said in the body, without a thread. */
+  const onReadCode: Final[] = [];
+  /** Those nobody verified, said in the body: the medium ones, and the important ones that opened no thread for it. */
+  const notVerified = unverified.filter((c) => c.severity === 'medium').map(asFinal);
+  /** Every finding nobody verified, whatever its severity, but those a thread carries. */
+  const unjudged = new Set([...unverified.filter((c) => c.severity !== 'high').map(asFinal), ...unverifiedHigh]);
+  for (const group of groups) {
+    // A thread still open raises the defect they share: it stays the only one.
+    const open = group.find((f) => f.open)?.open;
+    if (open) {
+      stillOpen.push(...group.filter((f) => !f.open).map((f) => ({ ...f, open })));
+      for (const f of group) unjudged.delete(f);
       continue;
     }
-    const key = `${f.path}:${at}`;
-    if (!placed.has(key) && !threaded.has(key)) placed.set(key, { ...f, line: at, onAdded: a.added.has(at) });
-    else inBody.push(f);
+    // Important, but a thread already raised it as such under another of its places: nothing the review before
+    // missed. One that raised it as less than that did not ask for it to be settled before the merge.
+    const raised = group.some((f) => f.known && f.severity === 'high');
+    /** The places of a finding a thread may open at. */
+    const mayOpen = (f: Final) => (missed(f) && !raised ? placesOf(f) : placesOf(f).filter(isNewAt));
+    // One thread for the group, on the member that can open it, at the first of its places that can: one that
+    // changed before the others, and an added line first, which GitHub never refuses.
+    const spots = group.flatMap((f) => {
+      if (f.severity === 'low') return [];
+      const free = mayOpen(f).flatMap((at) => {
+        const line = freeLine(at);
+        return line === null ? [] : [{ f, at, line }];
+      });
+      const changed = free.filter(({ at }) => isNewAt(at));
+      return changed.length > 0 ? changed : free;
+    });
+    const rank = ({ f, at, line }: (typeof spots)[number]) => (onAdded({ path: at.path, line }) ? 0 : 8) + 2 * RANK[f.severity] + (f.verified ? 0 : 1);
+    const [spot] = spots.sort((a, b) => rank(a) - rank(b));
+    if (spot) {
+      const { f: lead, at, line } = spot;
+      const severity = group.filter((f) => f.verified).reduce((worst, f) => (RANK[f.severity] < RANK[worst] ? f.severity : worst), lead.severity);
+      const known = lead.known ?? group.find((f) => f.known)?.known;
+      // Opened on its other side, the thread cites the finding's own place as the other one.
+      const { also: _, other: side, ...rest } = lead;
+      const other = at === side ? { path: lead.path, line: lead.line } : side;
+      const said = new Set([keyOf(at), keyOf({ path: at.path, line }), ...(other ? [keyOf(other)] : [])]);
+      const also: Named[] = [];
+      for (const p of group.flatMap((f) => [{ path: f.path, line: f.line, title: f.title }, ...(f.other ? [f.other] : []), ...(f.also ?? [])])) {
+        if (said.has(keyOf(p))) continue;
+        said.add(keyOf(p));
+        also.push(p);
+      }
+      placed.set(keyOf({ path: at.path, line }), { ...rest, path: at.path, line, severity, onAdded: onAdded({ path: at.path, line }), ...(other ? { other } : {}), ...(known ? { known } : {}), ...(also.length > 0 ? { also } : {}) });
+      for (const f of group) unjudged.delete(f);
+      merged += group.length - 1;
+      continue;
+    }
+    // No thread to share: each is said in full.
+    for (const f of group) {
+      const places = mayOpen(f);
+      if (f.severity !== 'low' && places.some((p) => lineOf(p) !== null)) crowded.push(f);
+      (f.severity === 'low' || lineOf(f) === null || places.length > 0 ? inBody : f.verified ? onReadCode : notVerified).push(f);
+    }
   }
   const threads = [...placed.values()].sort((a, b) => RANK[a.severity] - RANK[b.severity] || comparePaths(a.path, b.path) || a.line - b.line);
-  inBody.push(...threads.splice(limits.threads));
-  const notVerified = unverified.filter((c) => c.severity === 'medium').map(asFinal);
+  const overCap = threads.splice(limits.threads);
   const unread = [...new Set(chunks.flatMap((units, i) => (read.has(i) ? [] : units.map((u) => u.path))))];
 
   const tally = session.tally;
   const answered = [...tally.answered.entries()].map(([m, e]) => `${m} (${[...e].join(', ')})`).join(', ');
   const failures = Object.entries(tally.failures).map(([k, n]) => `${k} ${n}`).join(', ');
   const skipped = g.skipped.slice(0, 12).map((p) => `\`${p}\``).join(', ') + (g.skipped.length > 12 ? '…' : '');
+  const filesOf = (list: Iterable<Final>) => [...list].flatMap((f) => [f.path, ...(f.other ? [f.other.path] : []), ...(f.also ?? []).map((p) => p.path)]);
   const body = (refused: Final[]) => {
     const offThread = [...refused, ...inBody];
     const rest: Rest[] = [];
-    const offHeading = '#### Hors fil (mineures, sans ligne du diff, sur une ligne déjà commentée, au-delà du plafond de fils, ou refusées par GitHub)';
-    const unverifiedHeading = '#### Non vérifiées (temps ou relais épuisé avant la vérification, ou laissées sans verdict par le vérificateur)';
+    const offHeading = '#### Hors fil (mineures, sans ligne du diff, sur une ligne déjà commentée, ou refusées par GitHub)';
+    const capHeading = `#### Au-delà du plafond de fils (${limits.threads} par relecture)`;
+    const readHeading = '#### Sur du code déjà relu à la version précédente (pour information, sans fil)';
+    const openHeading = '#### Déjà signalées dans un fil encore ouvert';
+    const unverifiedHeading = `#### Non vérifiées (temps ou relais épuisé avant la vérification, ou laissées sans verdict par le vérificateur)`;
+    const listed = {
+      unread: unread.map(unreadItem),
+      off: offThread.map(listItem),
+      cap: overCap.map(listItem),
+      open: stillOpen.map(listItem),
+      read: onReadCode.map(listItem),
+      unverified: notVerified.map(listItem),
+    };
+    const room = shares(Object.values(listed).map((items) => items.reduce((n, item) => n + item.length + 1, 0)), LISTS_MAX, LIST_MAX);
+    const [unreadMax, offMax, capMax, openMax, readMax, unverifiedMax] = room as [number, number, number, number, number, number];
     const text = [
       ...(interrupted
         ? [
@@ -973,6 +1160,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
           ]
         : [
             `${input.askedBy ? ASKED_MARK : LOVABLE_MARK} head=${input.head} -->`,
+            leftLine({ unread: [...new Set([...unread, ...g.unshown])], unsettled: [...new Set(filesOf([...unjudged, ...crowded, ...overCap, ...refused]))] }),
             '### Relecture Lovable',
             input.askedBy
               ? `Relecture demandée sur cette PR par ${input.askedBy}, faite par le relais Lovable, payé en crédits Lovable. Elle s’ajoute à la revue de la PR, elle ne la remplace pas.`
@@ -991,6 +1179,12 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
           ? 'Rien à relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR.'
           : `Rien à relire : ${g.skipped.length} fichier(s), aucun avec un diff écrit à la main (verrous, build, binaires, fichiers supprimés, ou diff trop gros pour que GitHub le montre).`
         : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input.head.slice(0, 7)}\` · ${finals.length} retenue(s) et ${rejected} écartée(s) à la vérification, ${unverified.length} non vérifiée(s), sur ${candidates.length} candidate(s).`,
+      ...(past && targets.length > 0
+        ? [
+            '',
+            `Une version précédente (\`${past.head.slice(0, 7)}\`) avait été relue : un fil ne s’ouvre que sur du code changé depuis, ou pris comme nouveau (fichier que cette relecture n’avait pas lu, dont une remarque était restée sans fil, ou qui ne se compare pas), ou pour un problème important qu’aucun fil n’a signalé.${settled > 0 ? ` ${settled} remarque(s) déjà réglée(s) dans un fil de la PR ne sont pas reposées.` : ''}${merged > 0 ? ` ${merged} doublon(s) regroupé(s) avec la remarque de même cause.` : ''}`,
+          ]
+        : []),
       ...(unread.length > 0
         ? [
             '',
@@ -998,11 +1192,14 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
             interrupted
               ? `${UNREAD_HEADING} (relais arrêté avant leur lecture)`
               : `${UNREAD_HEADING} (le relais n’a pas pu les lire en ${passes} passe(s)${timeUp ? ', ou le temps de la recherche est épuisé' : ''} ; une suite de cette relecture relit seulement ceux-là — l’app \`lovable-reviewer\` la lance d’elle-même là où elle est installée, et on peut la demander : commentaire \`@lovable-reviewer\` ou étiquette \`${ASK_LABEL}\`${input.askedBy ? '' : ' ; la relecture compte quand même comme la revue de la PR'})`,
-            ...fit(unread.map(unreadItem), LIST_MAX),
+            ...fit(listed.unread, unreadMax),
           ]
         : []),
-      ...(offThread.length > 0 ? ['', offHeading, ...spill(offHeading, offThread.map(listItem), LIST_MAX, rest)] : []),
-      ...(notVerified.length > 0 ? ['', unverifiedHeading, ...spill(unverifiedHeading, notVerified.map(listItem), LIST_MAX, rest)] : []),
+      ...(offThread.length > 0 ? ['', offHeading, ...spill(offHeading, listed.off, offMax, rest)] : []),
+      ...(overCap.length > 0 ? ['', capHeading, ...spill(capHeading, listed.cap, capMax, rest)] : []),
+      ...(stillOpen.length > 0 ? ['', openHeading, ...spill(openHeading, listed.open, openMax, rest)] : []),
+      ...(onReadCode.length > 0 ? ['', readHeading, ...spill(readHeading, listed.read, readMax, rest)] : []),
+      ...(notVerified.length > 0 ? ['', unverifiedHeading, ...spill(unverifiedHeading, listed.unverified, unverifiedMax, rest)] : []),
       '',
       '<details><summary>Comment cette relecture a été faite</summary>',
       '',
@@ -1019,14 +1216,13 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   // Unasked, both callers relay only a head Copilot has not reviewed: a Copilot review of this head seen now
   // arrived during the relay, and stands. One of an earlier head does not: this head still has no review.
   // Every page: the newest review is on the last. A review a person asked for is theirs to have.
-  const copilotNames = [COPILOT_LOGIN, `${COPILOT_LOGIN}[bot]`, 'Copilot'];
   let ofHead = false;
   for (let page = 1; !input.askedBy && !ofHead; page++) {
     const batch = await gh.rest<{ user?: { login?: string } | null; state?: string; commit_id?: string }[] | null>('GET', gh.repoPath(`/pulls/${input.number}/reviews?per_page=100&page=${page}`));
     if (batch.status !== 200) break;
     const list = batch.data ?? [];
     for (const r of list) {
-      if (!copilotNames.includes(r.user?.login ?? '') || r.state === 'DISMISSED' || r.state === 'PENDING') continue;
+      if (!COPILOT_NAMES.includes(r.user?.login ?? '') || r.state === 'DISMISSED' || r.state === 'PENDING') continue;
       if (r.commit_id === input.head) ofHead = true;
     }
     if (list.length < 100) break;

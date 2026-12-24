@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { anchor, annotate, numbered, pack, reviewable, weight, type Unit } from '../src/diff.ts';
+import { anchor, annotate, changedLines, numbered, pack, reviewable, weight, type Unit } from '../src/diff.ts';
 
 /** A real patch of six hunks and the file at that head, recorded from GitHub (merge-gate #5). */
 const recorded = JSON.parse(readFileSync(new URL('./fixtures/merge-gate-5-patch.json', import.meta.url), 'utf8')) as {
@@ -104,4 +104,72 @@ describe('the line a comment goes on', () => {
   it('else the nearest added line within reach, before a nearer context line', () => assert.equal(anchor(14, a), 11));
   it('else the nearest context line within reach', () => assert.equal(anchor(22, a), 20));
   it('else none: the finding goes into the review’s body', () => assert.equal(anchor(40, a), null));
+});
+
+describe('the lines changed between two versions of a file', () => {
+  const lines = real.content.split('\n');
+  /** The file with `edit` made on its lines. */
+  const edited = (edit: (l: string[]) => void) => {
+    const copy = [...lines];
+    edit(copy);
+    return copy.join('\n');
+  };
+
+  it('leave out only lines the earlier version holds, in the same order, whatever the edit', () => {
+    // What a thread rests on: a changed line taken for a read one would silence a defect the push brought.
+    const versions: [string, string, string][] = [
+      ['a line edited', real.content, edited((l) => l.splice(40, 1, 'edited'))],
+      ['lines added and removed', real.content, edited((l) => { l.splice(10, 3); l.splice(60, 0, 'one', 'two', '', '}'); })],
+      ['a block moved', real.content, edited((l) => l.push(...l.splice(5, 30)))],
+      ['only repeated lines', '}\n\n}\n}\n\n', '}\n}\n\n\n}\n}\n'],
+      ['repeated lines around an edit', 'a\n}\n}\nb\n}\n}', 'a\n}\nnew\n}\nb\n}\n}\n}'],
+      ['nothing in common', 'a\nb\nc', 'd\ne'],
+      ['emptied', real.content, ''],
+      ['written', '', real.content],
+    ];
+    for (const [name, before, after] of versions) {
+      const changed = changedLines(before, after);
+      const kept = after.split('\n').filter((_, i) => !changed.has(i + 1));
+      const old = before.split('\n');
+      let at = 0;
+      for (const line of kept) {
+        at = old.indexOf(line, at) + 1;
+        assert.ok(at > 0, `${name}: "${line}" is taken for a line already there`);
+      }
+      assert.equal(changed.size > 0, after !== '', name);
+    }
+  });
+
+  it('are found in a file made to nest pairs without end', () => {
+    // Every number sits twice but the first; past it, the next one is alone, and so on: one stretch inside another
+    // for each number. The third line of each keeps the two texts apart.
+    const nested = (apart: string) => Array.from({ length: 12_000 }, (_, k) => [`${k + 1}\n`, `${k}\n`, apart]).flat();
+    const [before, after] = [nested('a\n'), nested('b\n')];
+    const changed = changedLines(before.join(''), after.join(''));
+    let at = 0;
+    for (const line of after.filter((_, i) => !changed.has(i + 1))) {
+      at = before.indexOf(line, at) + 1;
+      assert.ok(at > 0, line);
+    }
+  });
+
+  it('hold every line a repeated one may have been added at, or removed from: the two texts do not say which', () => {
+    const run = (n: number) => ['start', ...Array.from({ length: n }, () => '  - same'), 'end'].join('\n');
+    assert.deepEqual([...changedLines(run(12), run(13))].sort((x, y) => x - y), Array.from({ length: 13 }, (_, i) => i + 2));
+    // Lines 1 to 13: the run left, and the line on each side of where one was removed.
+    assert.deepEqual([...changedLines(run(12), run(11))].sort((x, y) => x - y), Array.from({ length: 13 }, (_, i) => i + 1));
+    // A block of two lines slides by two.
+    assert.deepEqual([...changedLines('x\na\nb\na\nb\ny', 'x\na\nb\na\nb\na\nb\ny')].sort((x, y) => x - y), [2, 3, 4, 5, 6, 7]);
+  });
+
+  it('are the edited lines and no other, and the two sides of a removal', () => {
+    assert.deepEqual([...changedLines(real.content, real.content)], []);
+    assert.deepEqual([...changedLines(real.content, edited((l) => l.splice(40, 1, 'edited')))], [41]);
+    assert.deepEqual([...changedLines(real.content, edited((l) => l.splice(40, 0, 'one', 'two')))], [41, 42]);
+    assert.deepEqual([...changedLines('a\nb\nc\nd', 'a\nd')], [1, 2]);
+    assert.deepEqual([...changedLines('a\nb\nc', 'b\nc')], [1]);
+    assert.deepEqual([...changedLines('a\nb\nc\nd', 'a\nx\nb\nc\ny\nd')], [2, 5]);
+    assert.deepEqual([...changedLines('a\nb', 'a\nb\n')], [2], 'a final newline changes the last line');
+    assert.deepEqual([...changedLines(real.content, '')], [], 'an emptied file has no line left');
+  });
 });

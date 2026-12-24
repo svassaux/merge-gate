@@ -142,7 +142,7 @@ wake the gate each time the state changes:
 | a CI workflow finished | `workflow_run` of the CI workflows |
 | Copilot submitted its review, or never answers | the `*/5` sweep, which runs only while a `MERGE_GATE_AWAIT_<n>` repository variable exists; a watcher that sees the review can wake the gate at once with `gh workflow run merge-gate.yml -f pr=<n>` |
 | a deployment's commit status settled | the same sweep |
-| a thread resolved without a push | GitHub has no workflow event for it: the reviewer app ([The Lovable review](#the-lovable-review)) receives the webhook and, once no thread is open on a pull request the gate holds, dispatches `merge-gate.yml` on it (`src/wake.ts`; duplicate dispatches of one pull request run one at a time, each reading its state afresh). On a repository the app does not serve: `gh workflow run merge-gate.yml -f pr=<n>`, or click *Ready for review* |
+| a thread resolved without a push | GitHub has no workflow event for it: the reviewer app ([The Lovable review](#the-lovable-review)) receives the webhook and, once no thread is open on a pull request the gate holds, dispatches `merge-gate.yml` on it (`src/wake.ts`; one run at a time handles a pull request, a waiting one is replaced by the next, and the one that starts reads the state afresh). On a repository the app does not serve: `gh workflow run merge-gate.yml -f pr=<n>`, or click *Ready for review* |
 
 Nothing Copilot does wakes the gate. A run started by its `pull_request_review` event, or by the
 `workflow_run` of its dynamic `Copilot` workflow, waits for an approval and never executes
@@ -220,6 +220,41 @@ included quota is spent. Each step spends as much as a relay call allows, many t
   A run that only watches another run's review never writes over its status, even when it fails: that
   status is the review's lock.
   Nothing is posted when the head moved during the review: the run of the new head reviews that one.
+- **Later versions** (2026-12-23: on email-revenge #3 six versions opened 62 threads, the last ones mostly
+  points already answered; on the five pull requests measured, half of the threads opened after the first
+  review sat on code it had already read). Once a version of the pull request was reviewed, by Copilot or by
+  the relay, the review of the next one (`src/history.ts`):
+  - *remembers.* It reads the review threads of the pull request with their last answers, and which lines
+    changed since the version reviewed before, compared file by file at the two versions — an amended
+    commit pushed over the last one has no useful comparison on GitHub. A call has room for part of the
+    threads only: those on its files first, then the newest. The models look first at the changed lines; the
+    verifier names the thread that already raises a finding and rejects it when an answer there settles it
+    (intended, accepted, left to later work, or fixed and the code shows it), even in a thread still open. An
+    answer that decides nothing (none, a question, an acknowledgement) settles nothing, resolved or not. A
+    finding it keeps links the thread that got an answer; when the thread is still open, it is said in the
+    body only. On a public repository only the answers of its owner, of apps, and of the members and
+    collaborators who can write to it count; what a stranger raises is read as such, and holds back no thread
+    until someone whose word counts answers it.
+  - *opens a thread only on what changed*, within 3 lines, or for an important finding no thread raised yet (one
+    closed without an answer that counts raised nothing) — for one nobody verified, only where no thread sits
+    on its file. The others are listed in the body and hold nothing. A finding with several places (its other side,
+    its duplicates) opens on one that changed. A file counts as changed as a whole when nobody read it at the
+    version before, when a finding on it was left without a verdict, past the cap on threads or on a line
+    another thread held, or when it cannot be compared: GitHub does not give its earlier content, it is a
+    link or not UTF-8. A stretch too repetitive to align counts as changed too; code that a change of base
+    alone brings into the diff does not.
+  - *opens one thread for one defect.* The findings kept are grouped by cause in one last call, with those a
+    thread still open raises: a group that holds one of these opens nothing. Of the others that may open a
+    thread, one on an added line first, then the most severe, speaks for the group, whose places it names, at
+    the worst severity verified among them. When that call fails, or none of a group may open one, each
+    finding stands for itself.
+
+  Each review tells the next what it left, in the second line of its body, which GitHub does not show:
+  `<!-- merge-gate:left {"unread":[…],"unsettled":[…]} -->`, a list being `null` when it is too long to
+  hold. A review without that line, from a gate older than it, counts every file as changed, once.
+
+  The first review of a pull request writes that line and does nothing else of this: it stays as complete as
+  described above.
 
 The relay is Lovable's hosting behind Cloudflare: a call it has not answered in about 126 s never
 will (524). Hence many bounded calls, each one effort lower after a timeout (two timeouts at one effort
@@ -347,7 +382,7 @@ pnpm check        # typecheck, tests, build, and dist/ must be the build of src/
   to that query, recorded with `scripts/record-fixture.ts`.
 - `src/gate.ts` acts, in an order that leaves a recognizable state if a run dies halfway.
 - `src/review.ts` is the Lovable review: `src/diff.ts` shapes what it reads, `src/prompts.ts` what it
-  asks, `src/relay.ts` calls the relay. `test/review.test.ts` runs it on a real patch with a fake
+  asks, `src/history.ts` what the versions before left it, `src/relay.ts` calls the relay. `test/review.test.ts` runs it on a real patch with a fake
   relay; `test/relay.test.ts` parses the relay's real answers.
 - This repository gates its own pull requests through the same shared job, with the checked-out action
   (`.github/workflows/merge-gate.yml` calls `gate.yml` with `local: true`). A change is proven on a real
