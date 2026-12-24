@@ -15,12 +15,12 @@ export const COPILOT_NAMES: readonly string[] = [COPILOT_LOGIN, `${COPILOT_LOGIN
 /** Copilot also answers a request it could not serve (its credits, an error) with a review, which read nothing: its first sentence says so. */
 const COPILOT_READ_NOTHING = /^\s*Copilot\b[^.\n]*\b(?:unable to review|wasn['’]t able to review)\b/i;
 
-/** Whether a Copilot review left a file unread: it names them under "Files not reviewed (1)", as `* **path**: reason`. Any file may be one when it names fewer than it counts. */
+/** Whether a Copilot review left a file unread: it names them under "Files not reviewed (1)", as `* **path**: reason`, the path as code or not. Any file may be one when it names fewer than it counts. */
 function copilotSkipped(body: string): (path: string) => boolean {
   const [list, count] = /^(?:<\w+>|[^\w\n])*Files not reviewed(?: \((\d+)\))?[\s\S]*?(?=<\/details>|$(?![\s\S]))/m.exec(body) ?? [];
   if (list === undefined) return () => false;
   const paths = new Set([...list.matchAll(/^[*-] \*\*(.+?)\*\*:/gm)].map((m) => m[1] as string));
-  return (path) => paths.has(path) || paths.size < Number(count ?? 1);
+  return (path) => paths.has(path) || paths.has(`\`${path}\``) || paths.size < Number(count ?? 1);
 }
 
 /** The full mark of a review of ours, asked or standing in: an interrupted one carries none. */
@@ -71,7 +71,7 @@ interface ListedReview {
  * part, or when a review of ours does not say what it left: one an older gate wrote.
  */
 export async function previousVersion(gh: Api, number: number, head: string, writes: Trust, log: (line: string) => void): Promise<PreviousVersion | null> {
-  let list: { items: ListedReview[]; complete: boolean };
+  let list: { items: ListedReview[]; missing: string | null };
   try {
     list = await listAll<ListedReview>(gh, gh.repoPath(`/pulls/${number}/reviews`));
   } catch (error) {
@@ -90,7 +90,7 @@ export async function previousVersion(gh: Api, number: number, head: string, wri
     if (marked && marked === r.commit_id && (await writes(r.user?.type, r.author_association, r.user?.login))) versions.push({ head: marked, body, copilot: false });
   }
   const last = versions.filter((v) => v.head !== head).at(-1);
-  if (!list.complete) log(`Lovable : revues précédentes lues en partie (GitHub), ${last ? 'chaque fichier est pris comme nouveau' : 'cette version est relue comme une première'}`);
+  if (list.missing !== null) log(`Lovable : revues précédentes lues en partie (${list.missing}), ${last ? 'chaque fichier est pris comme nouveau' : 'cette version est relue comme une première'}`);
   if (!last) return null;
   const reviews = versions.filter((v) => v.head === last.head);
   const leftBy = reviews.filter((v) => v.copilot).map((v) => copilotSkipped(v.body));
@@ -98,7 +98,7 @@ export async function previousVersion(gh: Api, number: number, head: string, wri
   /** What the last of them left unread is what all of them did: a continuation reads what the one before left. */
   const unread = ours.at(-1)?.unread;
   const unsettled = ours.map((o) => o?.unsettled);
-  if (!list.complete || unsettled.some((paths) => !paths)) return { head: last.head, left: () => true };
+  if (list.missing !== null || unsettled.some((paths) => !paths)) return { head: last.head, left: () => true };
   if (unread) leftBy.push((path) => unread.includes(path));
   const open = new Set(unsettled.flatMap((paths) => paths ?? []));
   return { head: last.head, left: (path) => open.has(path) || leftBy.every((leaves) => leaves(path)) };
@@ -133,6 +133,9 @@ export function isNew(since: Since, line: number): boolean {
   for (let n = line - NEAR; n <= line + NEAR; n++) if (since.has(n)) return true;
   return false;
 }
+
+/** Whether a thread sends its reader to a file: it sits on it, or names it as our comments do. By file, as lines move from one version to the next. */
+export const shows = (d: Discussion, path: string): boolean => d.path === path || d.said.some((s) => s.text.split('`').some((code) => code.replace(/:\d+(?:[-–]\d+)?$/, '') === path));
 
 /** Characters the changed lines of one file take at most in a sheet. */
 const RANGES_MAX = 400;
@@ -189,15 +192,19 @@ export interface Discussion {
 }
 
 const COMMENT = 'id url body authorAssociation author{__typename login}';
+const LATEST = `pageInfo{hasPreviousPage startCursor} nodes{${COMMENT}}`;
 const DISCUSSIONS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       reviewThreads(first:100,after:$after){
         pageInfo{hasNextPage endCursor}
-        nodes{isResolved path line originalLine diffSide opening:comments(first:1){nodes{${COMMENT}}} latest:comments(last:100){nodes{${COMMENT}}}}
+        nodes{id isResolved path line originalLine diffSide opening:comments(first:1){nodes{${COMMENT}}} latest:comments(last:100){${LATEST}}}
       }
     }
   }
+}`;
+const OLDER_QUERY = `query($id:ID!,$before:String!){
+  node(id:$id){... on PullRequestReviewThread{latest:comments(last:100,before:$before){${LATEST}}}}
 }`;
 
 interface RawComment {
@@ -208,7 +215,13 @@ interface RawComment {
   author: { __typename?: string; login: string } | null;
 }
 
+interface Latest {
+  pageInfo: { hasPreviousPage: boolean; startCursor: string | null };
+  nodes: (RawComment | null)[];
+}
+
 export interface RawThread {
+  id: string;
   isResolved: boolean;
   path: string;
   line: number | null;
@@ -216,15 +229,17 @@ export interface RawThread {
   /** `LEFT`: its lines are those of the code before the pull request. */
   diffSide: 'LEFT' | 'RIGHT';
   opening: { nodes: (RawComment | null)[] };
-  latest: { nodes: (RawComment | null)[] };
+  latest: Latest;
 }
 
 interface DiscussionsAnswer {
   repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: (RawThread | null)[] } } | null } | null;
 }
 
-/** The answers kept of a thread, its last ones; a hundred are read, as those of strangers do not count. */
+/** The answers kept of a thread, its last ones. */
 const ANSWERS = 3;
+/** The pages of a hundred comments read of one thread at most, from its end, until they hold that many: those of strangers do not count, and may be posted to push the others away. */
+const COMMENT_PAGES = 10;
 
 /** A comment's words on one line, without its footer and its hidden marks. */
 const plain = (body: string) =>
@@ -234,8 +249,11 @@ const plain = (body: string) =>
     .replace(/\s+/g, ' ')
     .trim();
 
-/** The pull request's threads, oldest first, without the answers of strangers. Throws when GitHub does not give them all. */
-export async function discussionsOf(gh: Api, number: number, trust: Trust): Promise<Discussion[]> {
+/**
+ * The pull request's threads, oldest first, without the answers of strangers. Throws when GitHub does not give them
+ * all; a thread whose older comments it does not give keeps the answers read, which the log says.
+ */
+export async function discussionsOf(gh: Api, number: number, trust: Trust, log: (line: string) => void): Promise<Discussion[]> {
   const out: Discussion[] = [];
   let after: string | null = null;
   for (;;) {
@@ -247,7 +265,20 @@ export async function discussionsOf(gh: Api, number: number, trust: Trust): Prom
       if (!t || !first) continue;
       const counts = (c: RawComment) => trust(c.author?.__typename, c.authorAssociation, c.author?.login);
       const answers: RawComment[] = [];
-      for (const c of t.latest.nodes) if (c && c.id !== first.id && (await counts(c))) answers.push(c);
+      for (let latest: Latest | undefined = t.latest, page = 1; latest; page++) {
+        const counted: RawComment[] = [];
+        for (const c of latest.nodes) if (c && c.id !== first.id && (await counts(c))) counted.push(c);
+        answers.unshift(...counted);
+        const { hasPreviousPage, startCursor }: Latest['pageInfo'] = latest.pageInfo;
+        if (answers.length >= ANSWERS || !hasPreviousPage || !startCursor || page === COMMENT_PAGES) break;
+        try {
+          latest = (await gh.graphql<{ node: { latest?: Latest } | null }>(OLDER_QUERY, { id: t.id, before: startCursor })).node?.latest;
+          if (!latest) throw new Error('page absente');
+        } catch (error) {
+          log(`Lovable : anciens commentaires de ${first.url} illisibles (${why(error)}), une réponse ancienne peut manquer`);
+          break;
+        }
+      }
       const outside = !(await counts(first));
       const said = (c: RawComment) => ({ by: c.author?.login ?? 'ghost', text: plain(c.body) });
       const opening = said(first);
@@ -324,11 +355,12 @@ export async function pastOf(gh: Api, number: number, previous: PreviousVersion,
   const { head } = previous;
   let discussions: Discussion[] = [];
   try {
-    discussions = await discussionsOf(gh, number, trust);
+    discussions = await discussionsOf(gh, number, trust, log);
   } catch (error) {
     log(`Lovable : fils de la PR illisibles (${why(error)}), un point déjà discuté peut revenir`);
   }
-  const untouched = [...since.values()].filter((s) => s !== 'all' && s.size === 0).length;
-  log(`Lovable : version précédente ${head.slice(0, 7)}, ${since.size - untouched} fichier(s) changé(s) depuis sur ${since.size}, ${discussions.length} fil(s) déjà discuté(s)`);
+  const whole = [...since.values()].filter((s) => s === 'all').length;
+  const changed = [...since.values()].filter((s) => s !== 'all' && s.size > 0).length;
+  log(`Lovable : version précédente ${head.slice(0, 7)}, ${changed} fichier(s) changé(s) depuis et ${whole} pris comme nouveau(x) sur ${since.size}, ${discussions.length} fil(s) déjà discuté(s)`);
   return { head, since, discussions };
 }

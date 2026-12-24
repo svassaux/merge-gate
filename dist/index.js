@@ -112,13 +112,19 @@ async function readText(gh, path, ref) {
 async function listAll(gh, path) {
   const items = [];
   for (let page = 1; page <= 30; page++) {
-    const r = await gh.rest("GET", `${path}?per_page=100&page=${page}`);
-    if (r.status !== 200) return { items, complete: false };
+    let r;
+    try {
+      r = await gh.rest("GET", `${path}?per_page=100&page=${page}`);
+    } catch (error) {
+      if (page === 1) throw error;
+      return { items, missing: error instanceof Error ? error.message : String(error) };
+    }
+    if (r.status !== 200) return { items, missing: `page ${page} : ${r.status}` };
     const list2 = r.data ?? [];
     items.push(...list2);
-    if (list2.length < 100) return { items, complete: true };
+    if (list2.length < 100) return { items, missing: null };
   }
-  return { items, complete: false };
+  return { items, missing: "limite de 30 pages atteinte" };
 }
 async function canWrite(gh, login) {
   const response = await gh.rest("GET", gh.repoPath(`/collaborators/${encodeURIComponent(login)}/permission`));
@@ -319,6 +325,26 @@ function anchor(line, a, reach = 3) {
   return null;
 }
 var DEPTH = 50;
+function above(lines, from, to) {
+  let top = from;
+  for (let k = to; top > 0; top--) {
+    do
+      k--;
+    while (k >= top && lines[k] !== lines[top - 1]);
+    if (k < top) break;
+  }
+  return from - top;
+}
+function below(lines, from, to) {
+  let end = to;
+  for (let k = from - 1; end < lines.length; end++) {
+    do
+      k++;
+    while (k < end && lines[k] !== lines[end]);
+    if (k === end) break;
+  }
+  return end - to;
+}
 function changedLines(before, after) {
   const linesOf = (text) => text === "" ? [] : text.split(/(?<=\n)/);
   const a = linesOf(before);
@@ -333,22 +359,13 @@ function changedLines(before, after) {
       a1--;
       b1--;
     }
-    if (b0 === b1) {
-      if (a0 === a1) return;
-      let up = 0;
-      while (a0 > up && b0 > up && a[a0 - up - 1] === a[a1 - up - 1]) up++;
-      for (let n = b0 - up; n <= b0 + 1; n++) if (n >= 1 && n <= b.length) changed.add(n);
-      return;
-    }
-    if (a0 === a1) {
-      let from = b0;
-      while (from > 0 && b[from - 1] === b[from + b1 - b0 - 1]) from--;
-      for (let n = from + 1; n <= b1; n++) changed.add(n);
-      return;
-    }
+    if (a0 === a1 && b0 === b1) return;
     const pairs = depth === DEPTH ? [] : uniquePairs(a, a0, a1, b, b0, b1);
     if (pairs.length === 0) {
-      for (let n = b0 + 1; n <= b1; n++) changed.add(n);
+      const beside = (moves) => moves > 0 || b0 === b1 ? moves + 1 : 0;
+      const up = Math.max(above(b, b0, b1), beside(above(a, a0, a1)));
+      const down = Math.max(below(b, b0, b1), beside(below(a, a0, a1)));
+      for (let n = Math.max(1, b0 + 1 - up); n <= Math.min(b.length, b1 + down); n++) changed.add(n);
       return;
     }
     for (const [i, j] of pairs) {
@@ -399,7 +416,7 @@ function copilotSkipped(body) {
   const [list2, count] = /^(?:<\w+>|[^\w\n])*Files not reviewed(?: \((\d+)\))?[\s\S]*?(?=<\/details>|$(?![\s\S]))/m.exec(body) ?? [];
   if (list2 === void 0) return () => false;
   const paths = new Set([...list2.matchAll(/^[*-] \*\*(.+?)\*\*:/gm)].map((m) => m[1]));
-  return (path) => paths.has(path) || paths.size < Number(count ?? 1);
+  return (path) => paths.has(path) || paths.has(`\`${path}\``) || paths.size < Number(count ?? 1);
 }
 var MARKED = new RegExp(`^(?:${LOVABLE_MARK}|${ASKED_MARK}) head=([0-9a-f]{40}) -->`);
 function writersOf(gh) {
@@ -433,14 +450,14 @@ async function previousVersion(gh, number, head, writes, log) {
     if (marked && marked === r.commit_id && await writes(r.user?.type, r.author_association, r.user?.login)) versions.push({ head: marked, body, copilot: false });
   }
   const last = versions.filter((v) => v.head !== head).at(-1);
-  if (!list2.complete) log(`Lovable : revues pr\xE9c\xE9dentes lues en partie (GitHub), ${last ? "chaque fichier est pris comme nouveau" : "cette version est relue comme une premi\xE8re"}`);
+  if (list2.missing !== null) log(`Lovable : revues pr\xE9c\xE9dentes lues en partie (${list2.missing}), ${last ? "chaque fichier est pris comme nouveau" : "cette version est relue comme une premi\xE8re"}`);
   if (!last) return null;
   const reviews = versions.filter((v) => v.head === last.head);
   const leftBy = reviews.filter((v) => v.copilot).map((v) => copilotSkipped(v.body));
   const ours = reviews.filter((v) => !v.copilot).map((v) => leftOf(v.body));
   const unread = ours.at(-1)?.unread;
   const unsettled = ours.map((o) => o?.unsettled);
-  if (!list2.complete || unsettled.some((paths) => !paths)) return { head: last.head, left: () => true };
+  if (list2.missing !== null || unsettled.some((paths) => !paths)) return { head: last.head, left: () => true };
   if (unread) leftBy.push((path) => unread.includes(path));
   const open = new Set(unsettled.flatMap((paths) => paths ?? []));
   return { head: last.head, left: (path) => open.has(path) || leftBy.every((leaves) => leaves(path)) };
@@ -461,6 +478,7 @@ function isNew(since, line) {
   for (let n = line - NEAR; n <= line + NEAR; n++) if (since.has(n)) return true;
   return false;
 }
+var shows = (d, path) => d.path === path || d.said.some((s) => s.text.split("`").some((code) => code.replace(/:\d+(?:[-–]\d+)?$/, "") === path));
 var RANGES_MAX = 400;
 function rangesOf(since) {
   if (since === "all") return "all of it";
@@ -492,19 +510,24 @@ function changedSheet(files, max) {
   return [...lines.slice(0, kept), changed > 0 ? `(and ${out} more files, ${changed} of them changed: take a file missing from this list as changed)` : `(and ${out} more files, unchanged)`];
 }
 var COMMENT = "id url body authorAssociation author{__typename login}";
+var LATEST = `pageInfo{hasPreviousPage startCursor} nodes{${COMMENT}}`;
 var DISCUSSIONS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       reviewThreads(first:100,after:$after){
         pageInfo{hasNextPage endCursor}
-        nodes{isResolved path line originalLine diffSide opening:comments(first:1){nodes{${COMMENT}}} latest:comments(last:100){nodes{${COMMENT}}}}
+        nodes{id isResolved path line originalLine diffSide opening:comments(first:1){nodes{${COMMENT}}} latest:comments(last:100){${LATEST}}}
       }
     }
   }
 }`;
+var OLDER_QUERY = `query($id:ID!,$before:String!){
+  node(id:$id){... on PullRequestReviewThread{latest:comments(last:100,before:$before){${LATEST}}}}
+}`;
 var ANSWERS = 3;
+var COMMENT_PAGES = 10;
 var plain = (body) => body.replace(/<!--[\s\S]*?-->/g, " ").replace(/<sub>[\s\S]*?<\/sub>/g, " ").replace(/\s+/g, " ").trim();
-async function discussionsOf(gh, number, trust) {
+async function discussionsOf(gh, number, trust, log) {
   const out = [];
   let after = null;
   for (; ; ) {
@@ -516,7 +539,20 @@ async function discussionsOf(gh, number, trust) {
       if (!t || !first) continue;
       const counts = (c) => trust(c.author?.__typename, c.authorAssociation, c.author?.login);
       const answers = [];
-      for (const c of t.latest.nodes) if (c && c.id !== first.id && await counts(c)) answers.push(c);
+      for (let latest = t.latest, page = 1; latest; page++) {
+        const counted = [];
+        for (const c of latest.nodes) if (c && c.id !== first.id && await counts(c)) counted.push(c);
+        answers.unshift(...counted);
+        const { hasPreviousPage, startCursor } = latest.pageInfo;
+        if (answers.length >= ANSWERS || !hasPreviousPage || !startCursor || page === COMMENT_PAGES) break;
+        try {
+          latest = (await gh.graphql(OLDER_QUERY, { id: t.id, before: startCursor })).node?.latest;
+          if (!latest) throw new Error("page absente");
+        } catch (error) {
+          log(`Lovable : anciens commentaires de ${first.url} illisibles (${why(error)}), une r\xE9ponse ancienne peut manquer`);
+          break;
+        }
+      }
       const outside = !await counts(first);
       const said = (c) => ({ by: c.author?.login ?? "ghost", text: plain(c.body) });
       const opening = said(first);
@@ -571,12 +607,13 @@ async function pastOf(gh, number, previous, since, trust, log) {
   const { head } = previous;
   let discussions = [];
   try {
-    discussions = await discussionsOf(gh, number, trust);
+    discussions = await discussionsOf(gh, number, trust, log);
   } catch (error) {
     log(`Lovable : fils de la PR illisibles (${why(error)}), un point d\xE9j\xE0 discut\xE9 peut revenir`);
   }
-  const untouched = [...since.values()].filter((s) => s !== "all" && s.size === 0).length;
-  log(`Lovable : version pr\xE9c\xE9dente ${head.slice(0, 7)}, ${since.size - untouched} fichier(s) chang\xE9(s) depuis sur ${since.size}, ${discussions.length} fil(s) d\xE9j\xE0 discut\xE9(s)`);
+  const whole = [...since.values()].filter((s) => s === "all").length;
+  const changed = [...since.values()].filter((s) => s !== "all" && s.size > 0).length;
+  log(`Lovable : version pr\xE9c\xE9dente ${head.slice(0, 7)}, ${changed} fichier(s) chang\xE9(s) depuis et ${whole} pris comme nouveau(x) sur ${since.size}, ${discussions.length} fil(s) d\xE9j\xE0 discut\xE9(s)`);
   return { head, since, discussions };
 }
 
@@ -823,7 +860,7 @@ For each candidate:
 Return one verdict for every candidate id.`;
 var VERIFIER_LATER_SYSTEM = `${VERIFIER_SYSTEM}
 
-This pull request was reviewed before, and its review discussions are given. For each candidate, look for the discussion that raises the same defect \u2014 worded otherwise, or anchored on another line or file, it is still the same one \u2014 and give its number in "discussion", else 0. When several do, prefer one that is not opened "(from outside)". Then:
+This pull request was reviewed before, and its review discussions are given. For each candidate, look for the discussions that raise the same defect \u2014 worded otherwise, or anchored on another line or file, it is still the same one \u2014 and give the number of one in "discussion", else 0. When several do, read the answers of each: give one whose answer settles the candidate, if there is one, else one still open, if there is one, and between two alike prefer one that is not opened "(from outside)". Then:
 - reject the candidate, with "settled" true, when an answer in the discussion settles it, even while the discussion is open: it says that the behaviour is intended, accepted or left to later work, or that it is fixed and the code shows the fix. Those who answer there, the author or another maintainer, decide what this pull request takes on: that you would have decided otherwise is no reason to keep it;
 - keep it when the code shows that the answer does not hold (an announced fix that is absent or incomplete, an explanation the code contradicts), and say in the explanation what contradicts it;
 - a discussion in which no answer decides (none given, a question, an acknowledgement) settles nothing, open or resolved: judge the code, and give its number all the same.
@@ -1136,11 +1173,12 @@ async function threadedLines(gh, number, head, log) {
     if (typeof r.id === "number" && marks.some((m) => (r.body ?? "").startsWith(m))) ours.add(r.id);
   }
   const lines = /* @__PURE__ */ new Set();
-  const comments = ours.size === 0 ? { items: [], complete: true } : await listAll(gh, gh.repoPath(`/pulls/${number}/comments`));
+  const comments = ours.size === 0 ? { items: [], missing: null } : await listAll(gh, gh.repoPath(`/pulls/${number}/comments`));
   for (const c of comments.items) {
     if (typeof c.pull_request_review_id === "number" && ours.has(c.pull_request_review_id) && c.path && typeof c.line === "number") lines.add(`${c.path}:${c.line}`);
   }
-  if (!reviews.complete || !comments.complete) log("Lovable : fils d\xE9j\xE0 ouverts lus en partie (GitHub), une ligne d\xE9j\xE0 comment\xE9e peut en recevoir un second");
+  const missing = reviews.missing ?? comments.missing;
+  if (missing !== null) log(`Lovable : fils d\xE9j\xE0 ouverts lus en partie (${missing}), une ligne d\xE9j\xE0 comment\xE9e peut en recevoir un second`);
   return lines;
 }
 var SEVERITY_LABEL = { high: "importante", medium: "moyenne", low: "mineure" };
@@ -1217,26 +1255,42 @@ async function follow(gh, number, comments, log) {
   }
   return comments.length;
 }
-var placesText = (places) => places.map((p) => `\`${p.path}:${p.line}\`${p.title ? ` (${p.title})` : ""}`).join(" ; ");
+function placesText(places, max) {
+  const texts = places.map(({ path, line, title, verified }) => {
+    const said = [...title ? [cut(title, 150)] : [], ...verified === void 0 ? [] : [verified ? "v\xE9rifi\xE9e ici" : "non v\xE9rifi\xE9e"]].join(", ");
+    return `\`${path}:${line}\`${said ? ` (${said})` : ""}`;
+  });
+  let size = 0;
+  const fitting = texts.filter((text) => size + text.length + 3 <= max && (size += text.length + 3));
+  const more = texts.length - fitting.length;
+  return [...fitting, ...more > 0 ? [`${more} autre(s) endroit(s)`] : []].join(" ; ");
+}
+function within(max, f, written) {
+  if (!f.also) return cut(written(""), max);
+  const counted = `${f.also.length} autre(s) endroit(s)`;
+  return cut(written(placesText(f.also, Math.min(max / 3, max - written(counted).length))), max);
+}
 function commentBody(f) {
-  return cut(
-    [
-      `**${f.title}** \xB7 ${SEVERITY_LABEL[f.severity]}${f.verified ? "" : " \xB7 non v\xE9rifi\xE9e (temps ou relais \xE9puis\xE9 avant la v\xE9rification)"}`,
+  return within(
+    COMMENT_MAX,
+    f,
+    (places) => [
+      `**${f.title}** \xB7 ${SEVERITY_LABEL[f.severity]}${f.verified ? "" : " \xB7 non v\xE9rifi\xE9e"}`,
       "",
       f.explanation,
       ...f.other ? ["", `**Autre c\xF4t\xE9** : \`${f.other.path}:${f.other.line}\``] : [],
       ...f.known ? ["", `D\xE9j\xE0 \xE9voqu\xE9 dans [ce fil](${f.known}), sans que la r\xE9ponse donn\xE9e r\xE8gle ce point.`] : [],
-      ...f.also ? ["", `**M\xEAme cause** : ${placesText(f.also)}`] : [],
+      ...places ? ["", `**M\xEAme cause** : ${places}`] : [],
       ...f.fix ? ["", `**Correctif propos\xE9** : ${f.fix}`] : [],
       "",
       `<sub>Relecture Lovable \xB7 ${f.by}${f.category ? ` \xB7 ${f.category}` : ""}</sub>`
-    ].join("\n"),
-    COMMENT_MAX
+    ].join("\n")
   );
 }
-var listItem = (f) => cut(
-  `- \`${f.path}:${f.line}\`${f.other ? ` (et \`${f.other.path}:${f.other.line}\`)` : ""} \u2014 **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? "" : ", non v\xE9rifi\xE9e"}).${f.known ? ` D\xE9j\xE0 \xE9voqu\xE9 dans [ce fil](${f.known}).` : ""}${f.open ? ` Voir [ce fil](${f.open}).` : ""}${f.also ? ` *M\xEAme cause :* ${placesText(f.also)}.` : ""} ${f.explanation}${f.fix ? ` *Correctif propos\xE9 :* ${f.fix}` : ""}`,
-  ITEM_MAX
+var listItem = (f) => within(
+  ITEM_MAX,
+  f,
+  (places) => `- \`${f.path}:${f.line}\`${f.other ? ` (et \`${f.other.path}:${f.other.line}\`)` : ""} \u2014 **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? "" : ", non v\xE9rifi\xE9e"}).${f.known ? ` D\xE9j\xE0 \xE9voqu\xE9 dans [ce fil](${f.known}).` : ""}${f.open ? ` Voir [ce fil](${f.open}).` : ""}${places ? ` *M\xEAme cause :* ${places}.` : ""} ${f.explanation}${f.fix ? ` *Correctif propos\xE9 :* ${f.fix}` : ""}`
 );
 async function post(gh, number, head, threads, body) {
   const strict = threads.filter((t) => t.onAdded);
@@ -1254,6 +1308,10 @@ async function post(gh, number, head, threads, body) {
   }
   throw new Error(`POST /pulls/${number}/reviews: 422`);
 }
+var numberOf = (given) => {
+  const n = typeof given === "string" && /^\d+$/.test(given) ? Number(given) : given;
+  return Number.isInteger(n) && n > 0 ? n : 0;
+};
 async function groupsOf(session, list2, deadline) {
   const texts = list2.map(({ path, line, severity, title, explanation, fix, other }, i) => ({ id: i + 1, path, line, severity, title, explanation, fix, ...other ? { other: `${other.path}:${other.line}` } : {} }));
   const a = await session.ask(WHOLE, "regroupement", GROUP_SYSTEM, groupPrompt(texts), GROUPS_SCHEMA, deadline);
@@ -1262,7 +1320,7 @@ async function groupsOf(session, list2, deadline) {
   const groupOf = /* @__PURE__ */ new Map();
   for (const raw of groups) {
     const ids = raw?.ids;
-    const members = Array.isArray(ids) ? ids.map((id) => Number(id) - 1).filter((i) => i in list2) : [];
+    const members = Array.isArray(ids) ? ids.map((id) => numberOf(id) - 1).filter((i) => i in list2) : [];
     const joined = new Set(members.flatMap((i) => [i, ...groupOf.get(i) ?? []]));
     for (const i of joined) groupOf.set(i, joined);
   }
@@ -1485,8 +1543,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   let rejected = 0;
   let settled = 0;
   const keptOf = /* @__PURE__ */ new Map();
-  const duplicates = [];
-  const refused = /* @__PURE__ */ new Set();
+  const duplicates = /* @__PURE__ */ new Map();
   const batches = [];
   for (const [i, list2] of [...byChunk.entries()].sort((a, b) => a[0] - b[0])) {
     const sorted = list2.sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line);
@@ -1529,15 +1586,16 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     b.judged = true;
     const verdicts = /* @__PURE__ */ new Map();
     for (const v of list2) {
-      const id = Number(v?.id);
-      if (Number.isInteger(id)) verdicts.set(id, v);
+      const id = numberOf(v?.id);
+      if (id) verdicts.set(id, v);
     }
     const shown = new Set(b.text.files.map((u) => u.path));
     for (const c of b.list) {
       const v = verdicts.get(c.id);
       const kept = v?.keep === true ? asFinding(v) : null;
       const f = kept && !shown.has(kept.path) ? { ...kept, path: c.path, line: c.line } : kept;
-      const raised = before?.shown.has(Number(v?.discussion)) ? past?.discussions.find((d) => d.n === Number(v?.discussion)) : void 0;
+      const named = numberOf(v?.discussion);
+      const raised = before?.shown.has(named) ? past?.discussions.find((d) => d.n === named) : void 0;
       const answered2 = raised !== void 0 && raised.said.length > 1;
       const seen = !raised || raised.stranger ? {} : !raised.resolved ? { open: raised.url } : answered2 ? { known: raised.url } : {};
       const bySettling = past !== null && v?.settled === true;
@@ -1546,28 +1604,42 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
         finals.push(final);
         keptOf.set(c.id, final);
       } else if (v?.keep === false && (bySettling ? answered2 : !before || v.settled === false)) {
+        const repeats = past && !bySettling ? /^\W*duplicate of\b(?:[^\w-]*(?:(?:candidate|finding|id)\b[^\w-]*)?(\d+)(?!\w|[.,]\d))?/i.exec(String(v.reason)) : null;
+        const of = repeats ? b.list.find((o) => o.id === Number(repeats[1]))?.id : void 0;
+        if (repeats && of === void 0) {
+          unverified.push({ ...c, ...seen });
+          continue;
+        }
         rejected++;
         if (bySettling) settled++;
-        const of = Number(/^\W*duplicate of\W*(\d+)/i.exec(String(v.reason))?.[1]);
-        if (past && !bySettling && of !== c.id && Number.isInteger(of)) duplicates.push({ of: b.list.some((o) => o.id === of) ? of : 0, c, seen });
-        else refused.add(c.id);
+        if (of !== void 0) duplicates.set(c.id, { of, c, seen });
       } else unverified.push(c);
     }
   };
   await session.run(batches.map(verify), verifyBy);
   for (const b of batches) if (!b.judged) unverified.push(...b.list);
-  const next = new Map(duplicates.map(({ of, c }) => [c.id, of]));
-  for (const { of, c, seen } of duplicates) {
-    let id = of;
-    for (const met = /* @__PURE__ */ new Set([c.id]); next.has(id) && !met.has(id); id = next.get(id)) met.add(id);
-    if (refused.has(id)) continue;
+  const endOf = (id) => {
+    for (const met = /* @__PURE__ */ new Set(); !met.has(id); id = duplicates.get(id)?.of ?? id) met.add(id);
+    return id;
+  };
+  for (const id of [...duplicates.keys()]) {
+    const end = duplicates.get(endOf(id));
+    if (!end) continue;
+    unverified.push({ ...end.c, ...end.seen });
+    duplicates.delete(end.c.id);
+    rejected--;
+  }
+  for (const [i, last] of unverified.entries()) {
+    const [first] = [...duplicates.values()].filter((d) => endOf(d.of) === last.id).sort((a, b) => RANK[a.c.severity] - RANK[b.c.severity]);
+    if (!first || RANK[first.c.severity] >= RANK[last.severity]) continue;
+    unverified[i] = { ...first.c, ...first.seen };
+    duplicates.delete(first.c.id);
+    duplicates.set(last.id, { of: first.c.id, c: last, seen: last });
+  }
+  for (const { of, c, seen } of duplicates.values()) {
+    const id = endOf(of);
     const kept = keptOf.get(id) ?? unverified.find((u) => u.id === id);
-    if (!kept) {
-      next.delete(c.id);
-      unverified.push({ ...c, ...seen });
-      rejected--;
-      continue;
-    }
+    if (!kept) continue;
     if (seen.open) kept.open ??= seen.open;
     if (seen.known) kept.known ??= seen.known;
     const known = new Set([kept, ...kept.other ? [kept.other] : [], ...kept.also ?? []].map(keyOf));
@@ -1624,42 +1696,47 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     }
     const raised = group.some((f) => f.known && f.severity === "high");
     const mayOpen = (f) => missed(f) && !raised ? placesOf(f) : placesOf(f).filter(isNewAt);
-    const spots = group.flatMap((f) => {
-      if (f.severity === "low") return [];
-      const free = mayOpen(f).flatMap((at) => {
+    const free = group.flatMap(
+      (f) => (f.severity === "low" ? [] : mayOpen(f)).flatMap((at) => {
         const line = freeLine(at);
         return line === null ? [] : [{ f, at, line }];
-      });
-      const changed = free.filter(({ at }) => isNewAt(at));
-      return changed.length > 0 ? changed : free;
-    });
+      })
+    );
+    const changed = free.filter(({ at }) => isNewAt(at));
     const rank = ({ f, at, line }) => (onAdded({ path: at.path, line }) ? 0 : 8) + 2 * RANK[f.severity] + (f.verified ? 0 : 1);
-    const [spot] = spots.sort((a, b) => rank(a) - rank(b));
+    const [spot] = (changed.length > 0 ? changed : free).sort((a, b) => rank(a) - rank(b));
     if (spot) {
-      const { f: lead, at, line } = spot;
+      const { f: opener, at, line } = spot;
+      const lead = opener.verified ? opener : group.find((f) => f.verified) ?? opener;
       const severity = group.filter((f) => f.verified).reduce((worst, f) => RANK[f.severity] < RANK[worst] ? f.severity : worst, lead.severity);
       const known = lead.known ?? group.find((f) => f.known)?.known;
       const { also: _, other: side, ...rest2 } = lead;
-      const other = at === side ? { path: lead.path, line: lead.line } : side;
-      const said = /* @__PURE__ */ new Set([keyOf(at), keyOf({ path: at.path, line }), ...other ? [keyOf(other)] : []]);
-      const also = [];
-      for (const p of group.flatMap((f) => [{ path: f.path, line: f.line, title: f.title }, ...f.other ? [f.other] : [], ...f.also ?? []])) {
-        if (said.has(keyOf(p))) continue;
+      const here = [keyOf(at), keyOf({ path: at.path, line })];
+      const other = at === side ? { path: lead.path, line: lead.line } : side && here.includes(keyOf(side)) ? void 0 : side;
+      const also = lead === opener ? [] : [...here.includes(keyOf(lead)) ? [] : [{ path: lead.path, line: lead.line, verified: true }], { path: opener.path, line: opener.line, title: opener.title, verified: false }];
+      const said = /* @__PURE__ */ new Set([...here, ...also.map(keyOf)]);
+      const namedBy = (f) => [{ path: f.path, line: f.line, title: f.title }, ...f.other ? [f.other] : [], ...f.also ?? []];
+      for (const p of group.flatMap((f) => lead.verified && !f.verified ? namedBy(f).map((place) => ({ ...place, verified: false })) : namedBy(f))) {
+        if (said.has(keyOf(p)) || other && keyOf(p) === keyOf(other) && (!p.title || p.title === lead.title)) continue;
         said.add(keyOf(p));
         also.push(p);
       }
-      placed.set(keyOf({ path: at.path, line }), { ...rest2, path: at.path, line, severity, onAdded: onAdded({ path: at.path, line }), ...other ? { other } : {}, ...known ? { known } : {}, ...also.length > 0 ? { also } : {} });
+      placed.set(keyOf({ path: at.path, line }), { ...rest2, path: at.path, line, severity, urgency: Math.min(RANK[severity], RANK[opener.severity]), onAdded: onAdded({ path: at.path, line }), ...other ? { other } : {}, ...known ? { known } : {}, ...also.length > 0 ? { also } : {} });
       for (const f of group) unjudged.delete(f);
       merged += group.length - 1;
       continue;
     }
     for (const f of group) {
       const places = mayOpen(f);
-      if (f.severity !== "low" && places.some((p) => lineOf(p) !== null)) crowded.push(f);
+      if (f.severity !== "low" && places.length > 0) crowded.push(f);
       (f.severity === "low" || lineOf(f) === null || places.length > 0 ? inBody : f.verified ? onReadCode : notVerified).push(f);
     }
   }
-  const threads = [...placed.values()].sort((a, b) => RANK[a.severity] - RANK[b.severity] || comparePaths(a.path, b.path) || a.line - b.line);
+  const untold = stillOpen.flatMap((f) => {
+    const thread = past?.discussions.find((d) => d.url === f.open);
+    return f.severity === "low" || !thread ? [] : placesOf(f).filter((p) => isNewAt(p) && !shows(thread, p.path)).map((p) => p.path);
+  });
+  const threads = [...placed.values()].sort((a, b) => a.urgency - b.urgency || RANK[a.severity] - RANK[b.severity] || comparePaths(a.path, b.path) || a.line - b.line);
   const overCap = threads.splice(limits.threads);
   const unread = [...new Set(chunks.flatMap((units, i) => read.has(i) ? [] : units.map((u) => u.path)))];
   const tally = session.tally;
@@ -1667,8 +1744,8 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   const failures = Object.entries(tally.failures).map(([k, n]) => `${k} ${n}`).join(", ");
   const skipped = g.skipped.slice(0, 12).map((p) => `\`${p}\``).join(", ") + (g.skipped.length > 12 ? "\u2026" : "");
   const filesOf = (list2) => [...list2].flatMap((f) => [f.path, ...f.other ? [f.other.path] : [], ...(f.also ?? []).map((p) => p.path)]);
-  const body = (refused2) => {
-    const offThread = [...refused2, ...inBody];
+  const body = (refused) => {
+    const offThread = [...refused, ...inBody];
     const rest2 = [];
     const offHeading = "#### Hors fil (mineures, sans ligne du diff, sur une ligne d\xE9j\xE0 comment\xE9e, ou refus\xE9es par GitHub)";
     const capHeading = `#### Au-del\xE0 du plafond de fils (${limits.threads} par relecture)`;
@@ -1691,7 +1768,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
         `${input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}` : scope ? "Copilot n\u2019a pas relu cette version de la PR" : `Copilot n\u2019a pas relu cette version de la PR (${input2.why})`}, et le relais Lovable s\u2019est arr\xEAt\xE9 en cours de relecture (${interrupted === "credits" ? "cr\xE9dits Lovable \xE9puis\xE9s" : "jeton refus\xE9"}) : voici ce qu\u2019il avait trouv\xE9, pour information. Cette relecture ne compte pas comme la revue de cette version.`
       ] : [
         `${input2.askedBy ? ASKED_MARK : LOVABLE_MARK} head=${input2.head} -->`,
-        leftLine({ unread: [.../* @__PURE__ */ new Set([...unread, ...g.unshown])], unsettled: [...new Set(filesOf([...unjudged, ...crowded, ...overCap, ...refused2]))] }),
+        leftLine({ unread: [.../* @__PURE__ */ new Set([...unread, ...g.unshown])], unsettled: [.../* @__PURE__ */ new Set([...filesOf([...unjudged, ...crowded, ...overCap, ...refused]), ...untold])] }),
         "### Relecture Lovable",
         input2.askedBy ? `Relecture demand\xE9e sur cette PR par ${input2.askedBy}, faite par le relais Lovable, pay\xE9 en cr\xE9dits Lovable. Elle s\u2019ajoute \xE0 la revue de la PR, elle ne la remplace pas.` : (
           // An unasked continuation's reason is the service's own, in English: the review it continues gave Copilot's.
@@ -1703,7 +1780,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
         `**Suite d\u2019une relecture pr\xE9c\xE9dente** : seuls les ${targets2.length} fichier(s) qu\u2019elle n\u2019avait pas relus${after !== void 0 ? " (et, sa liste coup\xE9e, tous ceux qui la suivaient)" : ""} sont lus ici ; ses remarques restent dans ses propres fils, et une ligne qu\u2019elle a d\xE9j\xE0 comment\xE9e n\u2019en re\xE7oit pas un second.${input2.askedBy ? "" : " La porte de fusion a pu compter la relecture de cette version avant cette suite : ces fils s\u2019ajoutent \xE0 la PR comme ceux de n\u2019importe qui, sans relancer la porte (`gh workflow run merge-gate.yml -f pr=<num\xE9ro>` la relance)."}`
       ] : [],
       "",
-      targets2.length === 0 ? scope ? "Rien \xE0 relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR." : `Rien \xE0 relire : ${g.skipped.length} fichier(s), aucun avec un diff \xE9crit \xE0 la main (verrous, build, binaires, fichiers supprim\xE9s, ou diff trop gros pour que GitHub le montre).` : `**${threads.length - refused2.length} remarque(s) en fil** sur \`${input2.head.slice(0, 7)}\` \xB7 ${finals.length} retenue(s) et ${rejected} \xE9cart\xE9e(s) \xE0 la v\xE9rification, ${unverified.length} non v\xE9rifi\xE9e(s), sur ${candidates.length} candidate(s).`,
+      targets2.length === 0 ? scope ? "Rien \xE0 relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR." : `Rien \xE0 relire : ${g.skipped.length} fichier(s), aucun avec un diff \xE9crit \xE0 la main (verrous, build, binaires, fichiers supprim\xE9s, ou diff trop gros pour que GitHub le montre).` : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input2.head.slice(0, 7)}\` \xB7 ${finals.length} retenue(s) et ${rejected} \xE9cart\xE9e(s) \xE0 la v\xE9rification, ${unverified.length} non v\xE9rifi\xE9e(s), sur ${candidates.length} candidate(s).`,
       ...past && targets2.length > 0 ? [
         "",
         `Une version pr\xE9c\xE9dente (\`${past.head.slice(0, 7)}\`) avait \xE9t\xE9 relue : un fil ne s\u2019ouvre que sur du code chang\xE9 depuis, ou pris comme nouveau (fichier que cette relecture n\u2019avait pas lu, dont une remarque \xE9tait rest\xE9e sans fil, ou qui ne se compare pas), ou pour un probl\xE8me important qu\u2019aucun fil n\u2019a signal\xE9.${settled > 0 ? ` ${settled} remarque(s) d\xE9j\xE0 r\xE9gl\xE9e(s) dans un fil de la PR ne sont pas repos\xE9es.` : ""}${merged > 0 ? ` ${merged} doublon(s) regroup\xE9(s) avec la remarque de m\xEAme cause.` : ""}`

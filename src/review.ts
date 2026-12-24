@@ -1,6 +1,6 @@
 import { anchor, annotate, comparePaths, numbered, pack, reviewable, weight, type Annotated, type FileDiff, type Unit } from './diff.ts';
 import { each, listAll, readFile, readText, type Api } from './github.ts';
-import { COPILOT_NAMES, changedSheet, changedSince, discussionSheet, everyone, isNew, pastOf, previousVersion, writersOf, type Past, type Since } from './history.ts';
+import { COPILOT_NAMES, changedSheet, changedSince, discussionSheet, everyone, isNew, pastOf, previousVersion, shows, writersOf, type Past, type Since } from './history.ts';
 import { ASKED_MARK, leftLine, LIST_CUT, LOVABLE_MARK, shares, UNREAD_HEADING, unreadItem, type LovableFailure } from './model.ts';
 import { ASK_LABEL } from './reviewer.ts';
 import {
@@ -42,7 +42,8 @@ import { RelayError, type Effort, type JsonAnswer, type Relay, type RelayFailure
  *
  * From the second reviewed version of a pull request on, the review knows the ones before it (`history.ts`): the
  * models read what was already discussed and which lines changed; a thread opens on the changed lines, or for an
- * important defect no thread raised yet, the rest goes into the body; and one defect seen from several places
+ * important defect no thread raised yet (one closed without an answer that counts raised nothing), the rest goes
+ * into the body; and one defect seen from several places
  * gets one thread, or none when a thread still open raises it. A first review does none of this. Each review
  * leaves to the next, in a line of its body no reader sees, the files it did not read or settle (`leftLine`).
  */
@@ -182,8 +183,8 @@ interface Place {
 
 const keyOf = (p: Place) => `${p.path}:${p.line}`;
 
-/** A place with what was found there; the other side of a finding has no words of its own. */
-type Named = Place & { title?: string };
+/** A place with what was found there; the other side of a finding has no words of its own. `verified`, in a thread that speaks for several findings: whether its verdict was given there, when it was not on its own line, or nobody judged the finding there. */
+type Named = Place & { title?: string; verified?: boolean };
 
 interface Candidate extends Finding {
   id: number;
@@ -418,11 +419,12 @@ async function threadedLines(gh: Api, number: number, head: string, log: (line: 
     if (typeof r.id === 'number' && marks.some((m) => (r.body ?? '').startsWith(m))) ours.add(r.id);
   }
   const lines = new Set<string>();
-  const comments = ours.size === 0 ? { items: [], complete: true } : await listAll<{ pull_request_review_id?: number | null; path?: string; line?: number | null }>(gh, gh.repoPath(`/pulls/${number}/comments`));
+  const comments = ours.size === 0 ? { items: [], missing: null } : await listAll<{ pull_request_review_id?: number | null; path?: string; line?: number | null }>(gh, gh.repoPath(`/pulls/${number}/comments`));
   for (const c of comments.items) {
     if (typeof c.pull_request_review_id === 'number' && ours.has(c.pull_request_review_id) && c.path && typeof c.line === 'number') lines.add(`${c.path}:${c.line}`);
   }
-  if (!reviews.complete || !comments.complete) log('Lovable : fils déjà ouverts lus en partie (GitHub), une ligne déjà commentée peut en recevoir un second');
+  const missing = reviews.missing ?? comments.missing;
+  if (missing !== null) log(`Lovable : fils déjà ouverts lus en partie (${missing}), une ligne déjà commentée peut en recevoir un second`);
   return lines;
 }
 
@@ -526,34 +528,52 @@ async function follow(gh: Api, number: number, comments: readonly string[], log:
   return comments.length;
 }
 
-/** The places of one defect, as a comment or an item of the body names them. */
-const placesText = (places: readonly Named[]) => places.map((p) => `\`${p.path}:${p.line}\`${p.title ? ` (${p.title})` : ''}`).join(' ; ');
+/** The places of one defect, as a comment or an item of the body names them: those that fit in `max` characters, and how many more there are. */
+function placesText(places: readonly Named[], max: number): string {
+  const texts = places.map(({ path, line, title, verified }) => {
+    const said = [...(title ? [cut(title, 150)] : []), ...(verified === undefined ? [] : [verified ? 'vérifiée ici' : 'non vérifiée'])].join(', ');
+    return `\`${path}:${line}\`${said ? ` (${said})` : ''}`;
+  });
+  let size = 0;
+  const fitting = texts.filter((text) => size + text.length + 3 <= max && (size += text.length + 3));
+  const more = texts.length - fitting.length;
+  return [...fitting, ...(more > 0 ? [`${more} autre(s) endroit(s)`] : [])].join(' ; ');
+}
+
+/**
+ * The text of a finding within `max` characters, the places of its defect included when it has several: a third of it
+ * at most, and no more than the rest leaves, so that naming them does not cut its fix. Those that do not fit are counted.
+ */
+function within(max: number, f: Final, written: (places: string) => string): string {
+  if (!f.also) return cut(written(''), max);
+  const counted = `${f.also.length} autre(s) endroit(s)`;
+  return cut(written(placesText(f.also, Math.min(max / 3, max - written(counted).length))), max);
+}
 
 function commentBody(f: Final): string {
-  return cut(
+  return within(COMMENT_MAX, f, (places) =>
     [
-      `**${f.title}** · ${SEVERITY_LABEL[f.severity]}${f.verified ? '' : ' · non vérifiée (temps ou relais épuisé avant la vérification)'}`,
+      `**${f.title}** · ${SEVERITY_LABEL[f.severity]}${f.verified ? '' : ' · non vérifiée'}`,
       '',
       f.explanation,
       ...(f.other ? ['', `**Autre côté** : \`${f.other.path}:${f.other.line}\``] : []),
       ...(f.known ? ['', `Déjà évoqué dans [ce fil](${f.known}), sans que la réponse donnée règle ce point.`] : []),
-      ...(f.also ? ['', `**Même cause** : ${placesText(f.also)}`] : []),
+      ...(places ? ['', `**Même cause** : ${places}`] : []),
       ...(f.fix ? ['', `**Correctif proposé** : ${f.fix}`] : []),
       '',
       `<sub>Relecture Lovable · ${f.by}${f.category ? ` · ${f.category}` : ''}</sub>`,
     ].join('\n'),
-    COMMENT_MAX,
   );
 }
 
 /** Links first, then places: a long text is cut at its end. */
 const listItem = (f: Final) =>
-  cut(
-    `- \`${f.path}:${f.line}\`${f.other ? ` (et \`${f.other.path}:${f.other.line}\`)` : ''} — **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? '' : ', non vérifiée'}).${f.known ? ` Déjà évoqué dans [ce fil](${f.known}).` : ''}${f.open ? ` Voir [ce fil](${f.open}).` : ''}${f.also ? ` *Même cause :* ${placesText(f.also)}.` : ''} ${f.explanation}${f.fix ? ` *Correctif proposé :* ${f.fix}` : ''}`,
-    ITEM_MAX,
+  within(ITEM_MAX, f, (places) =>
+    `- \`${f.path}:${f.line}\`${f.other ? ` (et \`${f.other.path}:${f.other.line}\`)` : ''} — **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? '' : ', non vérifiée'}).${f.known ? ` Déjà évoqué dans [ce fil](${f.known}).` : ''}${f.open ? ` Voir [ce fil](${f.open}).` : ''}${places ? ` *Même cause :* ${places}.` : ''} ${f.explanation}${f.fix ? ` *Correctif proposé :* ${f.fix}` : ''}`,
   );
 
-type Thread = Final & { onAdded: boolean };
+/** `urgency`: the rank it takes under the cap on threads, that of the finding that opens it when its words are another's. */
+type Thread = Final & { onAdded: boolean; urgency: number };
 
 /**
  * Post the review. GitHub refuses the whole review (422) when one comment's line does not resolve in
@@ -577,6 +597,12 @@ async function post(gh: Api, number: number, head: string, threads: Thread[], bo
   throw new Error(`POST /pulls/${number}/reviews: 422`);
 }
 
+/** A number a model gave for something it was shown, in quotes or not; 0, which numbers nothing, for anything else: `true` or `[1]` would convert to 1. */
+const numberOf = (given: unknown): number => {
+  const n = typeof given === 'string' && /^\d+$/.test(given) ? Number(given) : given;
+  return Number.isInteger(n) && (n as number) > 0 ? (n as number) : 0;
+};
+
 /** The findings that describe one defect, grouped by the deep model, each group in the order of `list`; none when it does not answer: each keeps its own thread. Two groups that share a finding are one. */
 async function groupsOf(session: Session, list: readonly Final[], deadline: number): Promise<Final[][]> {
   const texts = list.map(({ path, line, severity, title, explanation, fix, other }, i) => ({ id: i + 1, path, line, severity, title, explanation, fix, ...(other ? { other: `${other.path}:${other.line}` } : {}) }));
@@ -586,7 +612,7 @@ async function groupsOf(session: Session, list: readonly Final[], deadline: numb
   const groupOf = new Map<number, Set<number>>();
   for (const raw of groups as unknown[]) {
     const ids = (raw as { ids?: unknown } | null)?.ids;
-    const members = Array.isArray(ids) ? ids.map((id) => Number(id) - 1).filter((i) => i in list) : [];
+    const members = Array.isArray(ids) ? ids.map((id) => numberOf(id) - 1).filter((i) => i in list) : [];
     const joined = new Set(members.flatMap((i) => [i, ...(groupOf.get(i) ?? [])]));
     for (const i of joined) groupOf.set(i, joined);
   }
@@ -899,10 +925,9 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   let rejected = 0;
   /** Among them, those a thread of the pull request settled. */
   let settled = 0;
-  /** The findings kept, by their candidate's id; the candidates rejected as another's duplicate, with that one's id and the thread that raises them; the ids of those rejected otherwise. */
+  /** The findings kept, by their candidate's id; the candidates rejected as another's duplicate, by theirs, with that one's id and the thread that raises them. */
   const keptOf = new Map<number, Final>();
-  const duplicates: { of: number; c: Candidate; seen: Pick<Final, 'open' | 'known'> }[] = [];
-  const refused = new Set<number>();
+  const duplicates = new Map<number, { of: number; c: Candidate; seen: Pick<Final, 'open' | 'known'> }>();
   const batches: { text: ChunkText; task: string; list: Candidate[]; judged: boolean }[] = [];
   for (const [i, list] of [...byChunk.entries()].sort((a, b) => a[0] - b[0])) {
     // Sorted by place, so that duplicates of one defect land in the same batch and the verifier merges them.
@@ -954,8 +979,8 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     b.judged = true;
     const verdicts = new Map<number, unknown>();
     for (const v of list) {
-      const id = Number((v as { id?: unknown } | null)?.id);
-      if (Number.isInteger(id)) verdicts.set(id, v);
+      const id = numberOf((v as { id?: unknown } | null)?.id);
+      if (id) verdicts.set(id, v);
     }
     // The verifier sees the names of every file but the code of these only: a line it gives in another file
     // is a guess, and the finding stays where its finder put it, in a file of this call.
@@ -964,7 +989,8 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       const v = verdicts.get(c.id) as { keep?: unknown; reason?: unknown; discussion?: unknown; settled?: unknown } | undefined;
       const kept = v?.keep === true ? asFinding(v) : null;
       const f = kept && !shown.has(kept.path) ? { ...kept, path: c.path, line: c.line } : kept;
-      const raised = before?.shown.has(Number(v?.discussion)) ? past?.discussions.find((d) => d.n === Number(v?.discussion)) : undefined;
+      const named = numberOf(v?.discussion);
+      const raised = before?.shown.has(named) ? past?.discussions.find((d) => d.n === named) : undefined;
       const answered = raised !== undefined && raised.said.length > 1;
       // A thread resolved without an answer that counts did not deal with it: anyone may resolve their own pull
       // request's. Nor does one only strangers wrote in stand in for ours: they may have opened it to resolve it.
@@ -980,32 +1006,50 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       // it says settled by a discussion it was not shown, or in which nobody whose word counts answered, and one
       // it does not say settled or not, when it was shown discussions.
       else if (v?.keep === false && (bySettling ? answered : !before || v.settled === false)) {
+        const repeats = past && !bySettling ? /^\W*duplicate of\b(?:[^\w-]*(?:(?:candidate|finding|id)\b[^\w-]*)?(\d+)(?!\w|[.,]\d))?/i.exec(String(v.reason)) : null;
+        const of = repeats ? b.list.find((o) => o.id === Number(repeats[1]))?.id : undefined;
+        // Said to repeat no candidate this call was given: a number made up or none at all, which judged nothing.
+        if (repeats && of === undefined) {
+          unverified.push({ ...c, ...seen });
+          continue;
+        }
         rejected++;
         if (bySettling) settled++;
-        const of = Number(/^\W*duplicate of\W*(\d+)/i.exec(String(v.reason))?.[1]);
-        // One of another call is no finding this one was given: a number it made up.
-        if (past && !bySettling && of !== c.id && Number.isInteger(of)) duplicates.push({ of: b.list.some((o) => o.id === of) ? of : 0, c, seen });
-        else refused.add(c.id);
+        if (of !== undefined) duplicates.set(c.id, { of, c, seen });
       } else unverified.push(c);
     }
   };
   await session.run(batches.map(verify), verifyBy);
   for (const b of batches) if (!b.judged) unverified.push(...b.list);
   // From the second version on, a duplicate leaves its places and its thread to the finding it repeats, kept or
-  // left without a verdict: a thread cites them, and may open there when they are what changed. One that repeats
-  // nothing the verifier was given, or only its own duplicate, was not judged.
-  const next = new Map(duplicates.map(({ of, c }) => [c.id, of]));
-  for (const { of, c, seen } of duplicates) {
-    let id = of;
-    for (const met = new Set([c.id]); next.has(id) && !met.has(id); id = next.get(id) as number) met.add(id);
-    if (refused.has(id)) continue;
+  // left without a verdict: a thread cites them, and may open there when they are what changed.
+  /** The candidate a chain of duplicates ends at, or one of those it goes round. */
+  const endOf = (id: number): number => {
+    for (const met = new Set<number>(); !met.has(id); id = duplicates.get(id)?.of ?? id) met.add(id);
+    return id;
+  };
+  // One that repeats itself, or those that only repeat one another, were not judged: one of them is left unverified.
+  for (const id of [...duplicates.keys()]) {
+    const end = duplicates.get(endOf(id));
+    if (!end) continue;
+    unverified.push({ ...end.c, ...end.seen });
+    duplicates.delete(end.c.id);
+    rejected--;
+  }
+  // Nobody judged how severe the defect is where a chain ends on one left unverified: the most severe of those that
+  // lead there stands for them all, so that an important finding is not lost behind a minor one.
+  for (const [i, last] of unverified.entries()) {
+    const [first] = [...duplicates.values()].filter((d) => endOf(d.of) === last.id).sort((a, b) => RANK[a.c.severity] - RANK[b.c.severity]);
+    if (!first || RANK[first.c.severity] >= RANK[last.severity]) continue;
+    unverified[i] = { ...first.c, ...first.seen };
+    duplicates.delete(first.c.id);
+    duplicates.set(last.id, { of: first.c.id, c: last, seen: last });
+  }
+  for (const { of, c, seen } of duplicates.values()) {
+    const id = endOf(of);
     const kept = keptOf.get(id) ?? unverified.find((u) => u.id === id);
-    if (!kept) {
-      next.delete(c.id);
-      unverified.push({ ...c, ...seen });
-      rejected--;
-      continue;
-    }
+    // It repeats one rejected for good.
+    if (!kept) continue;
     if (seen.open) kept.open ??= seen.open;
     if (seen.known) kept.known ??= seen.known;
     const known = new Set([kept, ...(kept.other ? [kept.other] : []), ...(kept.also ?? [])].map(keyOf));
@@ -1065,7 +1109,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     groups = toPlace.filter((f) => !others.has(f)).map((f) => first.get(f) ?? [f]);
   }
   let merged = 0;
-  /** Findings that would have opened a thread, had another not held the line. */
+  /** Findings that would have opened a thread, had another not held the line, or had the diff held it. */
   const crowded: Final[] = [];
   /** Findings on code the version before already had: said in the body, without a thread. */
   const onReadCode: Final[] = [];
@@ -1086,34 +1130,39 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     const raised = group.some((f) => f.known && f.severity === 'high');
     /** The places of a finding a thread may open at. */
     const mayOpen = (f: Final) => (missed(f) && !raised ? placesOf(f) : placesOf(f).filter(isNewAt));
-    // One thread for the group, on the member that can open it, at the first of its places that can: one that
-    // changed before the others, and an added line first, which GitHub never refuses.
-    const spots = group.flatMap((f) => {
-      if (f.severity === 'low') return [];
-      const free = mayOpen(f).flatMap((at) => {
+    // One thread for the group, at the first of the places its members may open one: one that changed before the
+    // others, and an added line first, which GitHub never refuses.
+    const free = group.flatMap((f) =>
+      (f.severity === 'low' ? [] : mayOpen(f)).flatMap((at) => {
         const line = freeLine(at);
         return line === null ? [] : [{ f, at, line }];
-      });
-      const changed = free.filter(({ at }) => isNewAt(at));
-      return changed.length > 0 ? changed : free;
-    });
-    const rank = ({ f, at, line }: (typeof spots)[number]) => (onAdded({ path: at.path, line }) ? 0 : 8) + 2 * RANK[f.severity] + (f.verified ? 0 : 1);
-    const [spot] = spots.sort((a, b) => rank(a) - rank(b));
+      }),
+    );
+    const changed = free.filter(({ at }) => isNewAt(at));
+    const rank = ({ f, at, line }: (typeof free)[number]) => (onAdded({ path: at.path, line }) ? 0 : 8) + 2 * RANK[f.severity] + (f.verified ? 0 : 1);
+    const [spot] = (changed.length > 0 ? changed : free).sort((a, b) => rank(a) - rank(b));
     if (spot) {
-      const { f: lead, at, line } = spot;
+      const { f: opener, at, line } = spot;
+      // The words are those of a finding the verifier judged, when the group has one: the thread then says where
+      // its verdict was given, and that what was found on its own line was not judged.
+      const lead = opener.verified ? opener : (group.find((f) => f.verified) ?? opener);
       const severity = group.filter((f) => f.verified).reduce((worst, f) => (RANK[f.severity] < RANK[worst] ? f.severity : worst), lead.severity);
       const known = lead.known ?? group.find((f) => f.known)?.known;
       // Opened on its other side, the thread cites the finding's own place as the other one.
       const { also: _, other: side, ...rest } = lead;
-      const other = at === side ? { path: lead.path, line: lead.line } : side;
-      const said = new Set([keyOf(at), keyOf({ path: at.path, line }), ...(other ? [keyOf(other)] : [])]);
-      const also: Named[] = [];
-      for (const p of group.flatMap((f) => [{ path: f.path, line: f.line, title: f.title }, ...(f.other ? [f.other] : []), ...(f.also ?? [])])) {
-        if (said.has(keyOf(p))) continue;
+      const here = [keyOf(at), keyOf({ path: at.path, line })];
+      const other = at === side ? { path: lead.path, line: lead.line } : side && here.includes(keyOf(side)) ? undefined : side;
+      const also: Named[] =
+        lead === opener ? [] : [...(here.includes(keyOf(lead)) ? [] : [{ path: lead.path, line: lead.line, verified: true }]), { path: opener.path, line: opener.line, title: opener.title, verified: false }];
+      // The other side is cited without a title: another finding of the group that sits there is still named.
+      const said = new Set([...here, ...also.map(keyOf)]);
+      const namedBy = (f: Final): Named[] => [{ path: f.path, line: f.line, title: f.title }, ...(f.other ? [f.other] : []), ...(f.also ?? [])];
+      for (const p of group.flatMap((f) => (lead.verified && !f.verified ? namedBy(f).map((place) => ({ ...place, verified: false })) : namedBy(f)))) {
+        if (said.has(keyOf(p)) || (other && keyOf(p) === keyOf(other) && (!p.title || p.title === lead.title))) continue;
         said.add(keyOf(p));
         also.push(p);
       }
-      placed.set(keyOf({ path: at.path, line }), { ...rest, path: at.path, line, severity, onAdded: onAdded({ path: at.path, line }), ...(other ? { other } : {}), ...(known ? { known } : {}), ...(also.length > 0 ? { also } : {}) });
+      placed.set(keyOf({ path: at.path, line }), { ...rest, path: at.path, line, severity, urgency: Math.min(RANK[severity], RANK[opener.severity]), onAdded: onAdded({ path: at.path, line }), ...(other ? { other } : {}), ...(known ? { known } : {}), ...(also.length > 0 ? { also } : {}) });
       for (const f of group) unjudged.delete(f);
       merged += group.length - 1;
       continue;
@@ -1121,11 +1170,16 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     // No thread to share: each is said in full.
     for (const f of group) {
       const places = mayOpen(f);
-      if (f.severity !== 'low' && places.some((p) => lineOf(p) !== null)) crowded.push(f);
+      if (f.severity !== 'low' && places.length > 0) crowded.push(f);
       (f.severity === 'low' || lineOf(f) === null || places.length > 0 ? inBody : f.verified ? onReadCode : notVerified).push(f);
     }
   }
-  const threads = [...placed.values()].sort((a, b) => RANK[a.severity] - RANK[b.severity] || comparePaths(a.path, b.path) || a.line - b.line);
+  /** The files where what changed has a defect a thread still open raises without sending its reader there. */
+  const untold = stillOpen.flatMap((f) => {
+    const thread = past?.discussions.find((d) => d.url === f.open);
+    return f.severity === 'low' || !thread ? [] : placesOf(f).filter((p) => isNewAt(p) && !shows(thread, p.path)).map((p) => p.path);
+  });
+  const threads = [...placed.values()].sort((a, b) => a.urgency - b.urgency || RANK[a.severity] - RANK[b.severity] || comparePaths(a.path, b.path) || a.line - b.line);
   const overCap = threads.splice(limits.threads);
   const unread = [...new Set(chunks.flatMap((units, i) => (read.has(i) ? [] : units.map((u) => u.path))))];
 
@@ -1160,7 +1214,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
           ]
         : [
             `${input.askedBy ? ASKED_MARK : LOVABLE_MARK} head=${input.head} -->`,
-            leftLine({ unread: [...new Set([...unread, ...g.unshown])], unsettled: [...new Set(filesOf([...unjudged, ...crowded, ...overCap, ...refused]))] }),
+            leftLine({ unread: [...new Set([...unread, ...g.unshown])], unsettled: [...new Set([...filesOf([...unjudged, ...crowded, ...overCap, ...refused]), ...untold])] }),
             '### Relecture Lovable',
             input.askedBy
               ? `Relecture demandée sur cette PR par ${input.askedBy}, faite par le relais Lovable, payé en crédits Lovable. Elle s’ajoute à la revue de la PR, elle ne la remplace pas.`

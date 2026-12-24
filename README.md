@@ -225,9 +225,9 @@ included quota is spent. Each step spends as much as a relay call allows, many t
   review sat on code it had already read). Once a version of the pull request was reviewed, by Copilot or by
   the relay, the review of the next one (`src/history.ts`):
   - *remembers.* It reads the review threads of the pull request with their last answers, and which lines
-    changed since the version reviewed before, compared file by file at the two versions — an amended
-    commit pushed over the last one has no useful comparison on GitHub. A call has room for part of the
-    threads only: those on its files first, then the newest. The models look first at the changed lines; the
+    changed since the version reviewed before, compared file by file at the two versions: GitHub's own
+    comparison starts from their common ancestor, which for an amended commit gives back all that commit holds.
+    A call has room for part of the threads only: those on its files first, then the newest. The models look first at the changed lines; the
     verifier names the thread that already raises a finding and rejects it when an answer there settles it
     (intended, accepted, left to later work, or fixed and the code shows it), even in a thread still open. An
     answer that decides nothing (none, a question, an acknowledgement) settles nothing, resolved or not. A
@@ -239,15 +239,18 @@ included quota is spent. Each step spends as much as a relay call allows, many t
     closed without an answer that counts raised nothing) — for one nobody verified, only where no thread sits
     on its file. The others are listed in the body and hold nothing. A finding with several places (its other side,
     its duplicates) opens on one that changed. A file counts as changed as a whole when nobody read it at the
-    version before, when a finding on it was left without a verdict, past the cap on threads or on a line
-    another thread held, or when it cannot be compared: GitHub does not give its earlier content, it is a
-    link or not UTF-8. A stretch too repetitive to align counts as changed too; code that a change of base
-    alone brings into the diff does not.
+    version before, when a finding on it was left without a verdict, past the cap on threads or with no line
+    for its thread (another thread held it, or the diff does not hold it), when what changed in it has a
+    defect, a minor one aside, that a thread still open raises without naming that file, or when it cannot be compared: GitHub
+    does not give its earlier content, it is a link or not UTF-8. A stretch too repetitive to align counts as
+    changed too; code that a change of base alone brings into the diff does not.
   - *opens one thread for one defect.* The findings kept are grouped by cause in one last call, with those a
-    thread still open raises: a group that holds one of these opens nothing. Of the others that may open a
-    thread, one on an added line first, then the most severe, speaks for the group, whose places it names, at
-    the worst severity verified among them. When that call fails, or none of a group may open one, each
-    finding stands for itself.
+    thread still open raises: a group that holds one of these opens nothing. Another opens its thread at
+    one place its findings may open one: where the code changed first, then on an added line, then at the most
+    severe finding. That finding speaks for the group, or the most severe the verifier kept when it judged
+    this one not; the thread names its places, as many as fit, and counts the others, says which
+    were not verified, and bears the worst severity verified among them. When that call fails, or none of a
+    group may open a thread, each finding stands for itself.
 
   Each review tells the next what it left, in the second line of its body, which GitHub does not show:
   `<!-- merge-gate:left {"unread":[…],"unsettled":[…]} -->`, a list being `null` when it is too long to

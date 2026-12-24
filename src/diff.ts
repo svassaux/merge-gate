@@ -206,11 +206,38 @@ export function anchor(line: number, a: Pick<Annotated, 'commentable' | 'added'>
 const DEPTH = 50;
 
 /**
+ * How many lines right above `lines[from, to)`, a stretch the other text lacks, it may as well be missing
+ * instead: those found again further down, in the same order, so that the same text is left without them.
+ */
+function above(lines: readonly string[], from: number, to: number): number {
+  let top = from;
+  for (let k = to; top > 0; top--) {
+    do k--;
+    while (k >= top && lines[k] !== lines[top - 1]);
+    if (k < top) break;
+  }
+  return from - top;
+}
+
+/** The same, of the lines right below it. */
+function below(lines: readonly string[], from: number, to: number): number {
+  let end = to;
+  for (let k = from - 1; end < lines.length; end++) {
+    do k++;
+    while (k < end && lines[k] !== lines[end]);
+    if (k === end) break;
+  }
+  return end - to;
+}
+
+/**
  * The lines of `after` that `before` does not hold, 1-based. A removal leaves no line of its own: the lines
  * on both sides of the gap stand for it. Never too few: a line left out sits in both texts, in the same
  * order; where the lines repeat too much to be paired (none is unique in a stretch, or stretches nest past
  * `DEPTH`), the whole stretch counts, and lines added to a run of the same ones, or taken from it, count
- * wherever in the run they may have been. A line holds its end: the last one changes with the final newline.
+ * wherever in the run they may have been, whatever else changed beside it. Of lines that changed places, some are
+ * taken for the ones that moved, as any comparison must. A line holds its end: the last one changes with the final
+ * newline.
  */
 export function changedLines(before: string, after: string): Set<number> {
   const linesOf = (text: string) => (text === '' ? [] : text.split(/(?<=\n)/));
@@ -227,24 +254,15 @@ export function changedLines(before: string, after: string): Set<number> {
       a1--;
       b1--;
     }
-    // What was only added, or only removed, sits as low as it can: the same text comes of it one line higher
-    // each time the line above is the last of them.
-    if (b0 === b1) {
-      if (a0 === a1) return;
-      let up = 0;
-      while (a0 > up && b0 > up && a[a0 - up - 1] === a[a1 - up - 1]) up++;
-      for (let n = b0 - up; n <= b0 + 1; n++) if (n >= 1 && n <= b.length) changed.add(n);
-      return;
-    }
-    if (a0 === a1) {
-      let from = b0;
-      while (from > 0 && b[from - 1] === b[from + b1 - b0 - 1]) from--;
-      for (let n = from + 1; n <= b1; n++) changed.add(n);
-      return;
-    }
+    if (a0 === a1 && b0 === b1) return;
     const pairs = depth === DEPTH ? [] : uniquePairs(a, a0, a1, b, b0, b1);
     if (pairs.length === 0) {
-      for (let n = b0 + 1; n <= b1; n++) changed.add(n);
+      // The lines on both sides of what was removed stand for it, wherever it may have been; where others took
+      // its place, they stand for it there.
+      const beside = (moves: number) => (moves > 0 || b0 === b1 ? moves + 1 : 0);
+      const up = Math.max(above(b, b0, b1), beside(above(a, a0, a1)));
+      const down = Math.max(below(b, b0, b1), beside(below(a, a0, a1)));
+      for (let n = Math.max(1, b0 + 1 - up); n <= Math.min(b.length, b1 + down); n++) changed.add(n);
       return;
     }
     for (const [i, j] of pairs) {

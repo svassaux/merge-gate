@@ -3,7 +3,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer, type Server } from 'node:net';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { GitHub, HttpError, readFile, type Api } from '../src/github.ts';
+import { GitHub, HttpError, listAll, readFile, type Api } from '../src/github.ts';
 import { contentsOf } from './helpers.ts';
 
 /** What a network failure looks like to fetch, at each point of a request. */
@@ -39,6 +39,32 @@ describe('the GitHub client', () => {
       }
     });
   }
+});
+
+describe('a list read from GitHub', () => {
+  /** The list when GitHub answers each page as given: so many items, numbered through the pages, or an outage. */
+  const list = (...pages: (number | Error)[]) => {
+    let given = 0;
+    return listAll<number>({
+      rest: async (_method: string, path: string) => {
+        const page = pages[Number(/&page=(\d+)$/.exec(path)?.[1]) - 1];
+        if (page instanceof Error) throw page;
+        return { status: 200, data: Array.from({ length: page ?? 0 }, () => ++given) };
+      },
+    } as unknown as Api, '/list');
+  };
+
+  it('says why it is not whole, with what was read of it; an outage from its first page on is no list', async () => {
+    const said = async (...pages: (number | Error)[]) => {
+      const { items, missing } = await list(...pages);
+      assert.deepEqual(items, items.map((_, i) => i + 1), 'every page read, in its order');
+      return [items.length, missing];
+    };
+    assert.deepEqual(await said(100, 2), [102, null]);
+    assert.deepEqual(await said(100, 100, new Error('GitHub 502')), [200, 'GitHub 502']);
+    assert.deepEqual(await said(...Array.from({ length: 31 }, () => 100)), [3_000, 'limite de 30 pages atteinte']);
+    await assert.rejects(list(new Error('GitHub 502')), /GitHub 502/);
+  });
 });
 
 describe('a file read from GitHub', () => {
