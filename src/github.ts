@@ -156,7 +156,8 @@ export async function readText(gh: Api, path: string, ref: string): Promise<stri
 
 /**
  * Every page of a REST list (`path` without a query), 30 pages at most. `missing`: why the list is not whole, null
- * when it is. An outage on a page after the first keeps the pages read before it; one on the first throws.
+ * when its end was read: a thirtieth page that is full does not tell whether more follow. An outage on a page after
+ * the first keeps the pages read before it; one on the first throws.
  */
 export async function listAll<T>(gh: Api, path: string): Promise<{ items: T[]; missing: string | null }> {
   const items: T[] = [];

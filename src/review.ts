@@ -1,6 +1,6 @@
 import { anchor, annotate, comparePaths, numbered, pack, reviewable, weight, type Annotated, type FileDiff, type Unit } from './diff.ts';
 import { each, listAll, readFile, readText, type Api } from './github.ts';
-import { COPILOT_NAMES, changedSheet, changedSince, discussionSheet, everyone, isNew, pastOf, previousVersion, shows, writersOf, type Past, type Since } from './history.ts';
+import { COPILOT_NAMES, changedSheet, changedSince, discussionSheet, everyone, isNew, names, pastOf, previousVersion, shows, writersOf, type Past, type Since } from './history.ts';
 import { ASKED_MARK, leftLine, LIST_CUT, LOVABLE_MARK, shares, UNREAD_HEADING, unreadItem, type LovableFailure } from './model.ts';
 import { ASK_LABEL } from './reviewer.ts';
 import {
@@ -542,12 +542,14 @@ function placesText(places: readonly Named[], max: number): string {
 
 /**
  * The text of a finding within `max` characters, the places of its defect included when it has several: a third of it
- * at most, and no more than the rest leaves, so that naming them does not cut its fix. Those that do not fit are counted.
+ * at most, and no more than the rest leaves, so that naming them does not cut its fix. Those that do not fit are
+ * counted, unless their count alone would cut it.
  */
 function within(max: number, f: Final, written: (places: string) => string): string {
-  if (!f.also) return cut(written(''), max);
-  const counted = `${f.also.length} autre(s) endroit(s)`;
-  return cut(written(placesText(f.also, Math.min(max / 3, max - written(counted).length))), max);
+  const alone = written('');
+  if (!f.also) return cut(alone, max);
+  const left = max - written(`${f.also.length} autre(s) endroit(s)`).length;
+  return left < 0 && alone.length <= max ? alone : cut(written(placesText(f.also, Math.min(max / 3, left))), max);
 }
 
 function commentBody(f: Final): string {
@@ -572,7 +574,7 @@ const listItem = (f: Final) =>
     `- \`${f.path}:${f.line}\`${f.other ? ` (et \`${f.other.path}:${f.other.line}\`)` : ''} — **${f.title}** (${SEVERITY_LABEL[f.severity]}${f.verified ? '' : ', non vérifiée'}).${f.known ? ` Déjà évoqué dans [ce fil](${f.known}).` : ''}${f.open ? ` Voir [ce fil](${f.open}).` : ''}${places ? ` *Même cause :* ${places}.` : ''} ${f.explanation}${f.fix ? ` *Correctif proposé :* ${f.fix}` : ''}`,
   );
 
-/** `urgency`: the rank it takes under the cap on threads, that of the finding that opens it when its words are another's. */
+/** `urgency`: the rank it takes under the cap on threads, the more urgent of its own and that of the finding that opens it. */
 type Thread = Final & { onAdded: boolean; urgency: number };
 
 /**
@@ -1154,11 +1156,12 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       const other = at === side ? { path: lead.path, line: lead.line } : side && here.includes(keyOf(side)) ? undefined : side;
       const also: Named[] =
         lead === opener ? [] : [...(here.includes(keyOf(lead)) ? [] : [{ path: lead.path, line: lead.line, verified: true }]), { path: opener.path, line: opener.line, title: opener.title, verified: false }];
-      // The other side is cited without a title: another finding of the group that sits there is still named.
+      // The other side is cited without a title: a finding of the group that sits there is still named when it says
+      // something else, or when nobody judged it, unless that side is the very place of the finding the thread speaks for.
       const said = new Set([...here, ...also.map(keyOf)]);
       const namedBy = (f: Final): Named[] => [{ path: f.path, line: f.line, title: f.title }, ...(f.other ? [f.other] : []), ...(f.also ?? [])];
       for (const p of group.flatMap((f) => (lead.verified && !f.verified ? namedBy(f).map((place) => ({ ...place, verified: false })) : namedBy(f)))) {
-        if (said.has(keyOf(p)) || (other && keyOf(p) === keyOf(other) && (!p.title || p.title === lead.title))) continue;
+        if (said.has(keyOf(p)) || (other && keyOf(p) === keyOf(other) && (!p.title || (p.title === lead.title && (at === side || p.verified !== false))))) continue;
         said.add(keyOf(p));
         also.push(p);
       }
@@ -1174,13 +1177,19 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       (f.severity === 'low' || lineOf(f) === null || places.length > 0 ? inBody : f.verified ? onReadCode : notVerified).push(f);
     }
   }
-  /** The files where what changed has a defect a thread still open raises without sending its reader there. */
-  const untold = stillOpen.flatMap((f) => {
-    const thread = past?.discussions.find((d) => d.url === f.open);
-    return f.severity === 'low' || !thread ? [] : placesOf(f).filter((p) => isNewAt(p) && !shows(thread, p.path)).map((p) => p.path);
-  });
   const threads = [...placed.values()].sort((a, b) => a.urgency - b.urgency || RANK[a.severity] - RANK[b.severity] || comparePaths(a.path, b.path) || a.line - b.line);
   const overCap = threads.splice(limits.threads);
+  /**
+   * The files where what changed has a defect a thread raises without sending its reader there: one still open, or
+   * one opened here, which counts at most the places that did not fit in it.
+   */
+  const untold = [
+    ...stillOpen.flatMap((f) => {
+      const thread = past?.discussions.find((d) => d.url === f.open);
+      return f.severity === 'low' || !thread ? [] : placesOf(f).filter((p) => isNewAt(p) && !shows(thread, p.path));
+    }),
+    ...threads.flatMap((t) => [...(t.other ? [t.other] : []), ...(t.also ?? [])].filter((p) => p.path !== t.path && isNewAt(p) && !names(commentBody(t), p.path))),
+  ].map((p) => p.path);
   const unread = [...new Set(chunks.flatMap((units, i) => (read.has(i) ? [] : units.map((u) => u.path))))];
 
   const tally = session.tally;
@@ -1236,7 +1245,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       ...(past && targets.length > 0
         ? [
             '',
-            `Une version précédente (\`${past.head.slice(0, 7)}\`) avait été relue : un fil ne s’ouvre que sur du code changé depuis, ou pris comme nouveau (fichier que cette relecture n’avait pas lu, dont une remarque était restée sans fil, ou qui ne se compare pas), ou pour un problème important qu’aucun fil n’a signalé.${settled > 0 ? ` ${settled} remarque(s) déjà réglée(s) dans un fil de la PR ne sont pas reposées.` : ''}${merged > 0 ? ` ${merged} doublon(s) regroupé(s) avec la remarque de même cause.` : ''}`,
+            `Une version précédente (\`${past.head.slice(0, 7)}\`) avait été relue : un fil ne s’ouvre que sur du code changé depuis, ou pris comme nouveau (fichier que cette relecture n’avait pas lu, dont une remarque était restée sans fil, touché par le défaut d’un fil qui ne le nomme pas, ou qui ne se compare pas), ou pour un problème important qu’aucun fil n’a signalé.${settled > 0 ? ` ${settled} remarque(s) déjà réglée(s) dans un fil de la PR ne sont pas reposées.` : ''}${merged > 0 ? ` ${merged} doublon(s) regroupé(s) avec la remarque de même cause.` : ''}`,
           ]
         : []),
       ...(unread.length > 0

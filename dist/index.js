@@ -360,7 +360,7 @@ function changedLines(before, after) {
       b1--;
     }
     if (a0 === a1 && b0 === b1) return;
-    const pairs = depth === DEPTH ? [] : uniquePairs(a, a0, a1, b, b0, b1);
+    const pairs = a0 === a1 || b0 === b1 || depth === DEPTH ? [] : uniquePairs(a, a0, a1, b, b0, b1);
     if (pairs.length === 0) {
       const beside = (moves) => moves > 0 || b0 === b1 ? moves + 1 : 0;
       const up = Math.max(above(b, b0, b1), beside(above(a, a0, a1)));
@@ -478,7 +478,8 @@ function isNew(since, line) {
   for (let n = line - NEAR; n <= line + NEAR; n++) if (since.has(n)) return true;
   return false;
 }
-var shows = (d, path) => d.path === path || d.said.some((s) => s.text.split("`").some((code) => code.replace(/:\d+(?:[-–]\d+)?$/, "") === path));
+var names = (text, path) => text.split("`").slice(1, -1).some((code) => code === path || code.replace(/:\d+(?:[-–]\d+)?$/, "") === path);
+var shows = (d, path) => d.path === path || d.said.some((s) => names(s.text, path));
 var RANGES_MAX = 400;
 function rangesOf(since) {
   if (since === "all") return "all of it";
@@ -1266,9 +1267,10 @@ function placesText(places, max) {
   return [...fitting, ...more > 0 ? [`${more} autre(s) endroit(s)`] : []].join(" ; ");
 }
 function within(max, f, written) {
-  if (!f.also) return cut(written(""), max);
-  const counted = `${f.also.length} autre(s) endroit(s)`;
-  return cut(written(placesText(f.also, Math.min(max / 3, max - written(counted).length))), max);
+  const alone = written("");
+  if (!f.also) return cut(alone, max);
+  const left = max - written(`${f.also.length} autre(s) endroit(s)`).length;
+  return left < 0 && alone.length <= max ? alone : cut(written(placesText(f.also, Math.min(max / 3, left))), max);
 }
 function commentBody(f) {
   return within(
@@ -1717,7 +1719,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       const said = /* @__PURE__ */ new Set([...here, ...also.map(keyOf)]);
       const namedBy = (f) => [{ path: f.path, line: f.line, title: f.title }, ...f.other ? [f.other] : [], ...f.also ?? []];
       for (const p of group.flatMap((f) => lead.verified && !f.verified ? namedBy(f).map((place) => ({ ...place, verified: false })) : namedBy(f))) {
-        if (said.has(keyOf(p)) || other && keyOf(p) === keyOf(other) && (!p.title || p.title === lead.title)) continue;
+        if (said.has(keyOf(p)) || other && keyOf(p) === keyOf(other) && (!p.title || p.title === lead.title && (at === side || p.verified !== false))) continue;
         said.add(keyOf(p));
         also.push(p);
       }
@@ -1732,12 +1734,15 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       (f.severity === "low" || lineOf(f) === null || places.length > 0 ? inBody : f.verified ? onReadCode : notVerified).push(f);
     }
   }
-  const untold = stillOpen.flatMap((f) => {
-    const thread = past?.discussions.find((d) => d.url === f.open);
-    return f.severity === "low" || !thread ? [] : placesOf(f).filter((p) => isNewAt(p) && !shows(thread, p.path)).map((p) => p.path);
-  });
   const threads = [...placed.values()].sort((a, b) => a.urgency - b.urgency || RANK[a.severity] - RANK[b.severity] || comparePaths(a.path, b.path) || a.line - b.line);
   const overCap = threads.splice(limits.threads);
+  const untold = [
+    ...stillOpen.flatMap((f) => {
+      const thread = past?.discussions.find((d) => d.url === f.open);
+      return f.severity === "low" || !thread ? [] : placesOf(f).filter((p) => isNewAt(p) && !shows(thread, p.path));
+    }),
+    ...threads.flatMap((t) => [...t.other ? [t.other] : [], ...t.also ?? []].filter((p) => p.path !== t.path && isNewAt(p) && !names(commentBody(t), p.path)))
+  ].map((p) => p.path);
   const unread = [...new Set(chunks.flatMap((units, i) => read.has(i) ? [] : units.map((u) => u.path)))];
   const tally = session.tally;
   const answered = [...tally.answered.entries()].map(([m, e]) => `${m} (${[...e].join(", ")})`).join(", ");
@@ -1783,7 +1788,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       targets2.length === 0 ? scope ? "Rien \xE0 relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR." : `Rien \xE0 relire : ${g.skipped.length} fichier(s), aucun avec un diff \xE9crit \xE0 la main (verrous, build, binaires, fichiers supprim\xE9s, ou diff trop gros pour que GitHub le montre).` : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input2.head.slice(0, 7)}\` \xB7 ${finals.length} retenue(s) et ${rejected} \xE9cart\xE9e(s) \xE0 la v\xE9rification, ${unverified.length} non v\xE9rifi\xE9e(s), sur ${candidates.length} candidate(s).`,
       ...past && targets2.length > 0 ? [
         "",
-        `Une version pr\xE9c\xE9dente (\`${past.head.slice(0, 7)}\`) avait \xE9t\xE9 relue : un fil ne s\u2019ouvre que sur du code chang\xE9 depuis, ou pris comme nouveau (fichier que cette relecture n\u2019avait pas lu, dont une remarque \xE9tait rest\xE9e sans fil, ou qui ne se compare pas), ou pour un probl\xE8me important qu\u2019aucun fil n\u2019a signal\xE9.${settled > 0 ? ` ${settled} remarque(s) d\xE9j\xE0 r\xE9gl\xE9e(s) dans un fil de la PR ne sont pas repos\xE9es.` : ""}${merged > 0 ? ` ${merged} doublon(s) regroup\xE9(s) avec la remarque de m\xEAme cause.` : ""}`
+        `Une version pr\xE9c\xE9dente (\`${past.head.slice(0, 7)}\`) avait \xE9t\xE9 relue : un fil ne s\u2019ouvre que sur du code chang\xE9 depuis, ou pris comme nouveau (fichier que cette relecture n\u2019avait pas lu, dont une remarque \xE9tait rest\xE9e sans fil, touch\xE9 par le d\xE9faut d\u2019un fil qui ne le nomme pas, ou qui ne se compare pas), ou pour un probl\xE8me important qu\u2019aucun fil n\u2019a signal\xE9.${settled > 0 ? ` ${settled} remarque(s) d\xE9j\xE0 r\xE9gl\xE9e(s) dans un fil de la PR ne sont pas repos\xE9es.` : ""}${merged > 0 ? ` ${merged} doublon(s) regroup\xE9(s) avec la remarque de m\xEAme cause.` : ""}`
       ] : [],
       ...unread.length > 0 ? [
         "",
