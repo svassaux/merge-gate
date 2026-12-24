@@ -255,7 +255,7 @@ export function changedLines(before: string, after: string): Set<number> {
       b1--;
     }
     if (a0 === a1 && b0 === b1) return;
-    const pairs = depth === DEPTH ? [] : uniquePairs(a, a0, a1, b, b0, b1);
+    const pairs = a0 === a1 || b0 === b1 || depth === DEPTH ? [] : uniquePairs(a, a0, a1, b, b0, b1);
     if (pairs.length === 0) {
       // The lines on both sides of what was removed stand for it, wherever it may have been; where others took
       // its place, they stand for it there.

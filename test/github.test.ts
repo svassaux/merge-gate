@@ -42,17 +42,16 @@ describe('the GitHub client', () => {
 });
 
 describe('a list read from GitHub', () => {
-  /** The list when GitHub answers each page as given: so many items, numbered through the pages, or an outage. */
-  const list = (...pages: (number | Error)[]) => {
-    let given = 0;
-    return listAll<number>({
+  /** The list when GitHub answers each page as given: so many items, numbered by their place in it, or an outage. */
+  const list = (...pages: (number | Error)[]) =>
+    listAll<number>({
       rest: async (_method: string, path: string) => {
-        const page = pages[Number(/&page=(\d+)$/.exec(path)?.[1]) - 1];
+        const n = Number(/&page=(\d+)$/.exec(path)?.[1]);
+        const page = pages[n - 1] ?? new Error(`page ${n} is past the end`);
         if (page instanceof Error) throw page;
-        return { status: 200, data: Array.from({ length: page ?? 0 }, () => ++given) };
+        return { status: 200, data: Array.from({ length: page }, (_, i) => 100 * (n - 1) + i + 1) };
       },
     } as unknown as Api, '/list');
-  };
 
   it('says why it is not whole, with what was read of it; an outage from its first page on is no list', async () => {
     const said = async (...pages: (number | Error)[]) => {
@@ -60,7 +59,7 @@ describe('a list read from GitHub', () => {
       assert.deepEqual(items, items.map((_, i) => i + 1), 'every page read, in its order');
       return [items.length, missing];
     };
-    assert.deepEqual(await said(100, 2), [102, null]);
+    assert.deepEqual(await said(100, 2), [102, null], 'no page is asked for after the last');
     assert.deepEqual(await said(100, 100, new Error('GitHub 502')), [200, 'GitHub 502']);
     assert.deepEqual(await said(...Array.from({ length: 31 }, () => 100)), [3_000, 'limite de 30 pages atteinte']);
     await assert.rejects(list(new Error('GitHub 502')), /GitHub 502/);

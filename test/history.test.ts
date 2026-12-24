@@ -12,6 +12,23 @@ const V2 = 'b'.repeat(40);
 
 type Listed = Record<string, unknown>;
 
+/** What a query selects under a field; '' when it does not ask for it. */
+function under(query: string, field: string): string {
+  const opening = new RegExp(`\\b${field}\\b[^{}]*\\{`).exec(query);
+  if (!opening) return '';
+  const from = opening.index + opening[0].length;
+  let to = from;
+  for (let depth = 1; depth > 0 && to < query.length; to++) depth += query[to] === '{' ? 1 : query[to] === '}' ? -1 : 0;
+  return query.slice(from, to - 1);
+}
+
+/** Whether a selection holds a field itself, wherever it stands, not one of its fields. */
+function holds(selection: string, field: string): boolean {
+  let depth = 0;
+  const own = [...selection].filter((c) => (c === '{' ? depth++ : c === '}' ? --depth : depth) === 0).join('');
+  return new RegExp(`\\b${field}\\b`).test(own);
+}
+
 /** A pull request with these reviews, and these pages of threads. */
 class FakePull implements Api {
   readonly owner = 'svassaux';
@@ -27,7 +44,7 @@ class FakePull implements Api {
   /** The one it does not answer for. */
   silentPage = 0;
   /** How it fails to give the older comments of a thread: no answer, or a thread that is gone. */
-  olderFails: 'silent' | 'gone' | null = null;
+  olderFails: { id: string; how: 'silent' | 'gone' } | null = null;
   readonly asked: string[] = [];
   /** The GraphQL queries it answered. */
   queries = 0;
@@ -57,16 +74,19 @@ class FakePull implements Api {
   async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
     this.queries++;
     // As GitHub, only what the query selects.
-    const last = Number(/\blatest:\s*comments\(\s*last:\s*(\d+)/.exec(query)?.[1]);
-    if (!last) throw new Error('the answers of the threads are not asked for');
+    const answers = under(query, 'latest');
+    const last = Number(/\blatest:\s*comments\([^)]*\blast:\s*(\d+)/.exec(query)?.[1]);
+    if (!last || !holds(answers, 'nodes') || !holds(under(answers, 'nodes'), 'body')) throw new Error('the answers of the threads are not asked for');
+    const paged = ['hasPreviousPage', 'startCursor'].every((field) => holds(under(answers, 'pageInfo'), field));
     const latest = ({ latest: { nodes } }: RawThread, end = nodes.length) => {
       const start = Math.max(0, end - last);
-      return { nodes: nodes.slice(start, end), ...(/hasPreviousPage\s+startCursor/.test(query) ? { pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) } } : {}) };
+      return { nodes: nodes.slice(start, end), ...(paged ? { pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) } } : {}) };
     };
-    if (variables['id'] ? !/\blatest:\s*comments\([^)]*\bbefore:\s*\$before\b/.test(query) : !/\breviewThreads\([^)]*\)\s*\{\s*(?:pageInfo\s*\{[^}]*\}\s*)?nodes\s*\{\s*id\b/.test(query)) throw new Error('the older comments of a thread cannot be asked for');
+    if (variables['id'] ? !/\blatest:\s*comments\([^)]*\bbefore:\s*\$before\b/.test(query) : !holds(under(under(query, 'reviewThreads'), 'nodes'), 'id')) throw new Error('the older comments of a thread cannot be asked for');
     const older = this.pages.flat().find((t) => t.id === variables['id']);
-    if (older && this.olderFails === 'silent') throw new Error('GitHub 502');
-    if (older && this.olderFails === 'gone') return { node: null } as T;
+    const fails = older && this.olderFails?.id === older.id ? this.olderFails.how : null;
+    if (fails === 'silent') throw new Error('GitHub 502');
+    if (fails === 'gone') return { node: null } as T;
     if (older) return { node: { latest: latest(older, Number(variables['before'])) } } as T;
     const i = Number(variables['after'] ?? 0);
     const pageInfo = { hasNextPage: i + 1 < this.pages.length, endCursor: String(i + 1) };
@@ -264,10 +284,11 @@ describe('the discussions of a pull request', () => {
     assert.deepEqual(await read(decided, ...crowd(250)), { said: [decided.body], queries: 3 });
     assert.deepEqual(await read(decided, ...crowd(3_000)), { said: [], queries: 10 });
 
-    // An outage on the older comments of one thread costs neither its last answers nor the other threads.
-    for (const [olderFails, reason] of [['silent', 'GitHub 502'], ['gone', 'page absente']] as const) {
-      const gh = new FakePull([], [[thread('src/a.ts', [comment('No limit', bot), decided, ...crowd(150), noted]), thread('src/b.ts', [comment('The lock leaks', bot), decided])]]);
-      gh.olderFails = olderFails;
+    // An outage on the older comments of one thread costs neither its last answers nor the older ones of the next.
+    for (const [how, reason] of [['silent', 'GitHub 502'], ['gone', 'page absente']] as const) {
+      const failing = thread('src/a.ts', [comment('No limit', bot), decided, ...crowd(150), noted]);
+      const gh = new FakePull([], [[failing, thread('src/b.ts', [comment('The lock leaks', bot), decided, ...crowd(150)])]]);
+      gh.olderFails = { id: failing.id, how };
       const log: string[] = [];
       const all = await discussionsOf(gh, 9, writersOf(gh), (line) => log.push(line));
       assert.deepEqual(all.map((d) => d.said.slice(1).map((s) => s.text)), [[noted.body], [decided.body]]);
@@ -307,9 +328,10 @@ describe('the discussions of a pull request', () => {
   });
 
   it('send their reader to the files they sit on or name, and to no file whose name only starts the same', async () => {
-    const [d] = await discussions([[thread('src/own.ts', [comment('Same cause: `src/a:b.ts:42`, `src/c.ts` and `src/d.ts:3-9`', bot)])]]);
-    const named = ['src/own.ts', 'src/a:b.ts', 'src/c.ts', 'src/d.ts', 'src/a', 'src/c', 'c.ts'].filter((path) => shows(d!, path));
-    assert.deepEqual(named, ['src/own.ts', 'src/a:b.ts', 'src/c.ts', 'src/d.ts']);
+    const [d] = await discussions([[thread('src/own.ts', [comment('Same cause: `src/a:b.ts:42`, `src/c.ts` and `src/d.ts:3-9`, ``src/e.ts``; see `log:2026`', bot), comment('TODO', owner), comment('The ` is not escaped, see `src/f.ts:4`', bot)])]]);
+    const named = ['src/own.ts', 'src/a:b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts', 'log:2026', 'log', 'src/a', 'src/c', 'c.ts', 'TODO'].filter((path) => shows(d!, path));
+    // `log:2026` may be a file of that name or a line of `log`; a word outside code is no file.
+    assert.deepEqual(named, ['src/own.ts', 'src/a:b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts', 'log:2026', 'log']);
   });
 
   it('cannot be forged by the name of a file, which may hold a line break', async () => {

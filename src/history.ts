@@ -53,7 +53,7 @@ const why = (error: unknown) => (error instanceof Error ? error.message : String
 
 export interface PreviousVersion {
   head: string;
-  /** Whether that version's reviews all left this file unread, or left a finding on it without a verdict or a thread. */
+  /** Whether that version's reviews all left this file unread, or left a finding on it without a verdict, a thread, or its name in that thread. */
   left: (path: string) => boolean;
 }
 
@@ -134,8 +134,12 @@ export function isNew(since: Since, line: number): boolean {
   return false;
 }
 
-/** Whether a thread sends its reader to a file: it sits on it, or names it as our comments do. By file, as lines move from one version to the next. */
-export const shows = (d: Discussion, path: string): boolean => d.path === path || d.said.some((s) => s.text.split('`').some((code) => code.replace(/:\d+(?:[-–]\d+)?$/, '') === path));
+/** Whether a text names a file as our comments do: between two backticks, alone or with its line or lines. One backtick too many before it changes nothing. */
+export const names = (text: string, path: string): boolean =>
+  text.split('`').slice(1, -1).some((code) => code === path || code.replace(/:\d+(?:[-–]\d+)?$/, '') === path);
+
+/** Whether a thread sends its reader to a file: it sits on it, or names it. By file, as lines move from one version to the next. */
+export const shows = (d: Discussion, path: string): boolean => d.path === path || d.said.some((s) => names(s.text, path));
 
 /** Characters the changed lines of one file take at most in a sheet. */
 const RANGES_MAX = 400;

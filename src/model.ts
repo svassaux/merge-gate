@@ -63,7 +63,7 @@ export interface Left {
   unread: readonly string[] | null;
   /**
    * The files of a finding that got no thread for want of a verdict, of a line in the diff, of room under the cap, or
-   * of GitHub's agreement, and those a thread still open does not name though its defect is in what changed there.
+   * of GitHub's agreement, and those a thread left open does not name though its defect is in what changed there.
    */
   unsettled: readonly string[] | null;
 }
