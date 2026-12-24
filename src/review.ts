@@ -1,6 +1,6 @@
 import { anchor, annotate, comparePaths, numbered, pack, reviewable, weight, type Annotated, type FileDiff, type Unit } from './diff.ts';
 import { each, listAll, readFile, readText, type Api } from './github.ts';
-import { COPILOT_NAMES, changedSheet, changedSince, discussionSheet, everyone, isNew, names, pastOf, previousVersion, shows, writersOf, type Past, type Since } from './history.ts';
+import { COPILOT_NAMES, changedSheet, changedSince, discussionSheet, everyone, isNew, names, NEAR, pastOf, previousVersion, shows, writersOf, type Past, type Since } from './history.ts';
 import { ASKED_MARK, leftLine, LIST_CUT, LOVABLE_MARK, shares, UNREAD_HEADING, unreadItem, type LovableFailure } from './model.ts';
 import { ASK_LABEL } from './reviewer.ts';
 import {
@@ -34,13 +34,15 @@ import { RelayError, type Effort, type JsonAnswer, type Relay, type RelayFailure
  * The review the gate has the Lovable relay write when Copilot cannot: the most a relay call allows,
  * many times over. Every changed file is read in chunks that fit one call, with its whole content when it
  * fits; each chunk first by one model (every chunk has its first reader before any gets a second), then by
- * the other family and a third model while time remains; the diff as a whole once more
+ * the other family; the diff as a whole once more
  * for what only shows across files (each file's start only, past its size limit), and the parts compared on
  * what each defines, assumes or promises; and every candidate is checked against the code by a verifier
- * before it becomes a thread — an important one time left unjudged still gets its thread, said
+ * before it becomes a thread, the dearest model for the important ones alone — an important one time left
+ * unjudged still gets its thread, said
  * unverified. What a model cites is anchored on a line GitHub accepts, or goes into the review's body.
  *
- * From the second reviewed version of a pull request on, the review knows the ones before it (`history.ts`): the
+ * From the second reviewed version of a pull request on, the review reads only the files changed since the one
+ * before, or that it left (`history.ts`), and knows what was said: the
  * models read what was already discussed and which lines changed; a thread opens on the changed lines, or for an
  * important defect no thread raised yet (one closed without an answer that counts raised nothing), the rest goes
  * into the body; and one defect seen from several places
@@ -62,17 +64,20 @@ export interface ModelSpec {
  * thought 2,200 tokens at `high` in 40 s, GPT-6.1 sol 2,000 in 60 s, GPT-6 astra 2,200 in 78 s;
  * Gemini 4 argon answered in 9 to 11 s at `medium` or `low` and never within the relay's 126 s at
  * `high`; Gemini 3.8 Flash, the relay's default elsewhere, timed out on that review at every effort.
+ *
+ * DEEP verifies the important candidates and does nothing else (2026-12-24: searching and verifying everything,
+ * it took about 78 % of the 3,400 credits reviews cost in two days).
  */
 export const DEEP: ModelSpec = { id: 'openai/gpt-6.2-astra', label: 'GPT-6.2 astra', ladder: ['high', 'medium', 'low'] };
 export const SECOND: ModelSpec = { id: 'openai/gpt-6.2-sol', label: 'GPT-6.2 sol', ladder: ['high', 'medium', 'low'] };
 export const WIDE: ModelSpec = { id: 'google/gemini-4-argon', label: 'Gemini 4 argon', ladder: ['medium', null] };
 /**
- * The deep model on the calls over the whole pull request (the cross-file pass, the comparison of the parts'
- * notes), from medium and in a lane of their own. Measured 2026-12-21 on garmlink #279: at high, 4 calls of 4
+ * The calls over everything the review reads (the cross-file pass, the comparison of the parts' notes, the
+ * grouping), from medium and in a lane of their own. Measured 2026-12-21 on garmlink #279, with the deep model: at high, 4 calls of 4
  * timed out (19,000 to 36,000 tokens: the cross-file pass in two runs, the two comparisons), medium answered
  * in 12 to 24 s; and their timeouts, counted with the chunks', took high away from every chunk of the depth.
  */
-export const WHOLE: ModelSpec = { ...DEEP, ladder: ['medium', 'low'], lane: 'whole' };
+export const WHOLE: ModelSpec = { ...SECOND, ladder: ['medium', 'low'], lane: 'whole' };
 
 export interface Limits {
   /** Characters of diff and content in one chunk. */
@@ -528,28 +533,34 @@ async function follow(gh: Api, number: number, comments: readonly string[], log:
   return comments.length;
 }
 
-/** The places of one defect, as a comment or an item of the body names them: those that fit in `max` characters, and how many more there are. */
+/** The places of one defect, as a comment or an item of the body names them, within `max` characters: all of them, else those that fit beside the count of the others, else those that fit alone. */
 function placesText(places: readonly Named[], max: number): string {
   const texts = places.map(({ path, line, title, verified }) => {
     const said = [...(title ? [cut(title, 150)] : []), ...(verified === undefined ? [] : [verified ? 'vérifiée ici' : 'non vérifiée'])].join(', ');
     return `\`${path}:${line}\`${said ? ` (${said})` : ''}`;
   });
+  const all = texts.join(' ; ');
+  if (all.length <= max) return all;
+  const others = (n: number) => `${n} autre(s) endroit(s)`;
+  const counted = others(texts.length).length <= max;
+  const room = counted ? max - others(texts.length).length : max + 3;
   let size = 0;
-  const fitting = texts.filter((text) => size + text.length + 3 <= max && (size += text.length + 3));
-  const more = texts.length - fitting.length;
-  return [...fitting, ...(more > 0 ? [`${more} autre(s) endroit(s)`] : [])].join(' ; ');
+  const fitting = texts.filter((text) => size + text.length + 3 <= room && (size += text.length + 3));
+  return [...fitting, ...(counted ? [others(texts.length - fitting.length)] : [])].join(' ; ');
 }
 
 /**
  * The text of a finding within `max` characters, the places of its defect included when it has several: a third of it
  * at most, and no more than the rest leaves, so that naming them does not cut its fix. Those that do not fit are
- * counted, unless their count alone would cut it.
+ * counted, unless their count alone would cut it. A text too long without them gives only their count,
+ * which the cut keeps in the items of the body, where it comes before the explanation, not in a thread.
  */
 function within(max: number, f: Final, written: (places: string) => string): string {
   const alone = written('');
   if (!f.also) return cut(alone, max);
-  const left = max - written(`${f.also.length} autre(s) endroit(s)`).length;
-  return left < 0 && alone.length <= max ? alone : cut(written(placesText(f.also, Math.min(max / 3, left))), max);
+  if (alone.length > max) return cut(written(`${f.also.length} autre(s) endroit(s)`), max);
+  const left = max - (written('-').length - 1);
+  return written(placesText(f.also, Math.min(max / 3, left)));
 }
 
 function commentBody(f: Final): string {
@@ -605,7 +616,7 @@ const numberOf = (given: unknown): number => {
   return Number.isInteger(n) && (n as number) > 0 ? (n as number) : 0;
 };
 
-/** The findings that describe one defect, grouped by the deep model, each group in the order of `list`; none when it does not answer: each keeps its own thread. Two groups that share a finding are one. */
+/** The findings that describe one defect, grouped in one call, each group in the order of `list`; none when it does not answer: each keeps its own thread. Two groups that share a finding are one. */
 async function groupsOf(session: Session, list: readonly Final[], deadline: number): Promise<Final[][]> {
   const texts = list.map(({ path, line, severity, title, explanation, fix, other }, i) => ({ id: i + 1, path, line, severity, title, explanation, fix, ...(other ? { other: `${other.path}:${other.line}` } : {}) }));
   const a = await session.ask<{ groups?: unknown } | null>(WHOLE, 'regroupement', GROUP_SYSTEM, groupPrompt(texts), GROUPS_SCHEMA, deadline);
@@ -700,7 +711,8 @@ export interface ReviewInput {
   only?: readonly string[];
   /**
    * With `only`: the review before listed its unread files in path order and its list was cut for GitHub's
-   * size limit, after this path. Every file sorting after it is read too, the ones it had read included.
+   * size limit, after this path. Every file sorting after it is read too, the ones it had read included, unless
+   * unchanged since the version reviewed before.
    */
   after?: string;
 }
@@ -741,10 +753,19 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   const g = await gather(gh, input.number, input.head, inScope, log);
   if (!g) return { kind: 'moved' };
   const { past } = g;
-  const targets = g.reviewed.filter((r) => inScope(r.path));
-  const chunks = pack(g.units.filter((u) => inScope(u.path)), limits.chunk);
   const allFiles = g.reviewed.map((r) => r.path);
   const sinceOf = (path: string) => past?.since.get(path) ?? 'all';
+  // From the second reviewed version on, a file that did not change since the one before is not read again: that
+  // review read it and settled what it found there, else `sinceOf` says `all` — unless the pull request changed base
+  // since, which may bring in files it was never shown. A file a review of this very head left unread is read
+  // whatever the comparison says now.
+  const unchanged = new Set(allFiles.filter((path) => {
+    const since = sinceOf(path);
+    return past?.retargeted === false && inScope(path) && !scope?.has(path) && since !== 'all' && since.size === 0;
+  }));
+  const reads = (path: string) => inScope(path) && !unchanged.has(path);
+  const targets = g.reviewed.filter((r) => reads(r.path));
+  const chunks = pack(g.units.filter((u) => reads(u.path)), limits.chunk);
   /** What a call on `paths` is told of the versions before, with the numbers of the discussions it reads; null on a first review. */
   const earlier = (paths: ReadonlySet<string>, max: number): { text: EarlierText; shown: ReadonlySet<number> } | null => {
     if (!past) return null;
@@ -756,29 +777,28 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     return e ? { earlier: e.text } : {};
   };
   const pathsOf = (units: readonly { path: string }[]) => new Set(units.map((u) => u.path));
-  const chunkTexts: ChunkText[] = chunks.map((units, i) => ({ part: `part ${i + 1} of ${chunks.length}`, allFiles, files: units, ...told(pathsOf(units)) }));
+  const chunkTexts: ChunkText[] = chunks.map((units, i) => ({ part: `part ${i + 1} of ${chunks.length}`, allFiles, unchanged: [...unchanged], files: units, ...told(pathsOf(units)) }));
   const session = new Session(relay, clock, log, limits.concurrency);
-  const cross = !scope && g.reviewed.length > 1;
+  const cross = !scope && targets.length > 1;
   // The parts are compared on what each defines, assumes or promises: its first reader notes it with its
   // findings. Two parts of one file split for its size are parts all the same.
   const compare = !scope && chunks.length > 1;
   const notes = new Map<number, Note[]>();
-  log(`Lovable : ${targets.length} fichier(s) en ${chunks.length} lot(s), ${g.skipped.length} ignoré(s)${scope ? ' (suite : les fichiers non relus)' : ''}`);
+  log(`Lovable : ${targets.length} fichier(s) en ${chunks.length} lot(s), ${g.skipped.length} ignoré(s)${unchanged.size > 0 ? `, ${unchanged.size} inchangé(s) depuis la version précédente` : ''}${scope ? ' (suite : les fichiers non relus)' : ''}`);
 
   // Search. Coverage first: every chunk gets a first reader before any gets a second (2026-12-14, garmlink
   // #237: 41 chunks each read by two families in turn, the six minutes ran out on the sixteenth and the
   // files of the other twenty-five were never read). The first readers answer to no clock but the search's end
   // (2026-12-21, garmlink #279: 94 chunks, a fixed time read 18 of 170 files): a pass stops only when the
   // relay fails on `sick` chunks in a row, and the chunks still unread get another pass after a pause, while
-  // a pass reads something new. Then depth, in a time sized to the chunks: the deep family on each chunk it
-  // has not read, the diff as a whole once (each file's start, past its limit), the parts' notes compared, then
-  // the third reader while time remains.
+  // a pass reads something new. Then depth, in a time sized to its calls: the diff as a whole once (each file's
+  // start, past its limit), the parts' notes compared, then the other family on each chunk it has not read.
   const candidates: Candidate[] = [];
   let finders = 0;
   /** The chunks at least one model read: the files of any other go into the review as not read. */
   const read = new Set<number>();
-  /** The chunks the deep family read, so that the depth pass does not ask it twice. */
-  const deepRead = new Set<number>();
+  /** The chunks the second reader read in the first one's place, so that the depth pass does not ask it twice. */
+  const secondRead = new Set<number>();
   /** A search call; true when it answered a list of findings. */
   const find = (spec: ModelSpec, task: string, system: string, user: string, chunk: number | null, deadline: number, schema: object = FINDINGS_SCHEMA) => async (): Promise<boolean> => {
     const a = await session.ask<{ findings?: unknown[]; facts?: unknown } | null>(spec, task, system, user, schema, deadline);
@@ -791,7 +811,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     finders++;
     if (chunk !== null) {
       read.add(chunk);
-      if (spec.id === DEEP.id) deepRead.add(chunk);
+      if (spec.id === SECOND.id) secondRead.add(chunk);
       const facts = a?.value?.facts;
       if (schema === FINDINGS_FACTS_SCHEMA && Array.isArray(facts) && !notes.has(chunk)) notes.set(chunk, asNotes(facts, chunk + 1, new Set(chunks[chunk]?.map((u) => u.path))));
     }
@@ -807,14 +827,14 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   let misses = 0;
   /** How many passes tried each chunk: a pass the relay stopped short tries first the chunks no pass reached. */
   const tries = chunkTexts.map(() => 0);
-  /** The fast family on a chunk, the deep one in its place when that fails: a chunk with no reader is a gap. */
+  /** The fast family on a chunk, the other one in its place when that fails: a chunk with no reader is a gap. */
   const cover = (c: ChunkText, i: number) => async () => {
     if (read.has(i)) return 'skipped';
     tries[i] = (tries[i] ?? 0) + 1;
     const user = finderPrompt(g.text, c, compare);
     const schema = compare ? FINDINGS_FACTS_SCHEMA : FINDINGS_SCHEMA;
     await find(WIDE, `lot ${i + 1}`, FINDER_SYSTEM, user, i, searchEnd, schema)();
-    if (!read.has(i)) await find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, user, i, searchEnd, schema)();
+    if (!read.has(i)) await find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, user, i, searchEnd, schema)();
     misses = read.has(i) ? 0 : misses + 1;
   };
   let passes = 0;
@@ -848,23 +868,22 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   }
   /** The comparison calls that answered. */
   let compared = 0;
-  // The deep family's calls set the time: the third reader gets what is left of it.
-  const depthBy = budget(clock(), (cross ? 1 : 0) + comparing.length + chunks.length - deepRead.size, limits.find, searchEnd);
+  const depthBy = budget(clock(), (cross ? 1 : 0) + comparing.length + chunks.length - secondRead.size, limits.find, searchEnd);
   const depth: (() => Promise<unknown>)[] = [];
   /** How much of the diff the cross-file pass shows, when its size limit cut it: said in the body. */
   let crossCut: { percent: number; per: number } | null = null;
   /** Whether the cross-file pass answered: the body says so when it did not. */
   let crossAnswered = false;
   if (cross) {
-    const per = Math.floor(limits.cross / g.reviewed.length);
-    const cutDiffs = g.reviewed.some((r) => r.ann.text.length > per);
+    const per = Math.floor(limits.cross / targets.length);
+    const cutDiffs = targets.some((r) => r.ann.text.length > per);
     if (cutDiffs) {
-      const total = g.reviewed.reduce((n, r) => n + r.ann.text.length, 0);
-      const shown = g.reviewed.reduce((n, r) => n + Math.min(r.ann.text.length, per), 0);
+      const total = targets.reduce((n, r) => n + r.ann.text.length, 0);
+      const shown = targets.reduce((n, r) => n + Math.min(r.ann.text.length, per), 0);
       crossCut = { percent: Math.max(1, Math.floor((100 * shown) / total)), per };
     }
-    const diffs = g.reviewed.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}\n[… cut]` : r.ann.text }));
-    const call = find(WHOLE, 'transversal', CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs, told(new Set(allFiles)).earlier), null, depthBy);
+    const diffs = targets.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}\n[… cut]` : r.ann.text }));
+    const call = find(WHOLE, 'transversal', CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs, told(pathsOf(targets)).earlier, [...unchanged]), null, depthBy);
     depth.push(async () => {
       crossAnswered = await call();
     });
@@ -878,11 +897,10 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   });
   chunkTexts.forEach((c, i) =>
     depth.push(async () => {
-      if (deepRead.has(i)) return 'skipped';
-      await find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, depthBy)();
+      if (secondRead.has(i)) return 'skipped';
+      await find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, depthBy)();
     }),
   );
-  chunkTexts.forEach((c, i) => depth.push(find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, depthBy)));
   // A relay that read no chunk at all is down: the second opinions would fail the same way.
   const searched = read.size > 0 ? await session.run(depth, depthBy) : 0;
 
@@ -891,8 +909,8 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
     return { kind: 'failed', failure, threads: 0, line: `relecture Lovable impossible (${failure}) après ${session.tally.calls} appel(s), ${seconds(clock() - t0)}` };
   }
 
-  // Verification: every candidate against the code of its chunk, by the deep model, else the other
-  // family. A model may cite a file outside the chunk it read: it is judged with the chunk that holds it. A
+  // Verification: every candidate against the code of its chunk, the important ones by the deep model, the others
+  // by the second reader's, else the other family. A model may cite a file outside the chunk it read: it is judged with the chunk that holds it. A
   // disagreement between two chunks is judged with the code of its two sides, apart from its chunks' other
   // candidates: a chunk's reader and the comparer may then both report one defect.
   const lines = chunks.map((units) => units.map((u) => ({ path: u.path, lines: unitLines(u) })));
@@ -930,36 +948,45 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
   /** The findings kept, by their candidate's id; the candidates rejected as another's duplicate, by theirs, with that one's id and the thread that raises them. */
   const keptOf = new Map<number, Final>();
   const duplicates = new Map<number, { of: number; c: Candidate; seen: Pick<Final, 'open' | 'known'> }>();
-  const batches: { text: ChunkText; task: string; list: Candidate[]; judged: boolean }[] = [];
-  for (const [i, list] of [...byChunk.entries()].sort((a, b) => a[0] - b[0])) {
-    // Sorted by place, so that duplicates of one defect land in the same batch and the verifier merges them.
-    const sorted = list.sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line);
-    for (let k = 0; k < sorted.length; k += limits.batch) {
-      batches.push({ text: chunkTexts[i] as ChunkText, task: `vérif. lot ${i + 1}`, list: sorted.slice(k, k + limits.batch), judged: false });
-    }
-  }
+  const batches: { text: ChunkText; task: string; list: Candidate[]; judged: boolean; by: ModelSpec }[] = [];
   // A disagreement is judged with the code of its two sides: the unit of each, as many candidates to a call
   // as fit in two chunks.
   const unitAt = (p: Place): Unit | undefined => {
     const units = chunks[chunkOf(p)] ?? [];
     return units.find((u) => u.path === p.path && unitLines(u).has(p.line)) ?? units.find((u) => u.path === p.path);
   };
-  const pairs: { units: Unit[]; list: Candidate[] }[] = [];
-  for (const c of between.sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line)) {
-    const need = [unitAt(c), c.other && unitAt(c.other)].filter((u): u is Unit => u !== undefined);
-    const last = pairs.at(-1);
-    const union = [...new Set([...(last?.units ?? []), ...need])];
-    if (last && last.list.length < limits.batch && union.reduce((n, u) => n + weight(u), 0) <= 2 * limits.chunk) {
-      last.units = union;
-      last.list.push(c);
-    } else pairs.push({ units: need, list: [c] });
-  }
-  for (const p of pairs) {
-    const files = [...p.units].sort((a, b) => comparePaths(a.path, b.path));
-    batches.push({ text: { part: 'the two places each candidate puts side by side', allFiles, files }, task: 'vérif. entre lots', list: p.list, judged: false });
-  }
+  /** Queues the calls that judge the candidates `mine` takes, by `by`. */
+  const queue = (by: ModelSpec, mine: (c: Candidate, among: readonly Candidate[]) => boolean) => {
+    for (const [i, list] of [...byChunk.entries()].sort((a, b) => a[0] - b[0])) {
+      // Sorted by place, so that duplicates of one defect land in the same batch and the verifier merges them.
+      const sorted = list.filter((c) => mine(c, list)).sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line);
+      for (let k = 0; k < sorted.length; k += limits.batch) {
+        batches.push({ text: chunkTexts[i] as ChunkText, task: `vérif. lot ${i + 1}`, list: sorted.slice(k, k + limits.batch), judged: false, by });
+      }
+    }
+    const pairs: { units: Unit[]; list: Candidate[] }[] = [];
+    for (const c of between.filter((b) => mine(b, between)).sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line)) {
+      const need = [unitAt(c), c.other && unitAt(c.other)].filter((u): u is Unit => u !== undefined);
+      const last = pairs.at(-1);
+      const union = [...new Set([...(last?.units ?? []), ...need])];
+      if (last && last.list.length < limits.batch && union.reduce((n, u) => n + weight(u), 0) <= 2 * limits.chunk) {
+        last.units = union;
+        last.list.push(c);
+      } else pairs.push({ units: need, list: [c] });
+    }
+    for (const p of pairs) {
+      const files = [...p.units].sort((a, b) => comparePaths(a.path, b.path));
+      batches.push({ text: { part: 'the two places each candidate puts side by side', allFiles, files }, task: 'vérif. entre lots', list: p.list, judged: false, by });
+    }
+  };
+  // The important ones first, as time may run out. A lesser one beside an important one goes with it: two models
+  // often grade one defect differently, and only a call that holds both can merge them.
+  const important = (c: Candidate, among: readonly Candidate[]) =>
+    c.severity === 'high' || among.some((o) => o.severity === 'high' && o.path === c.path && Math.abs(o.line - c.line) <= NEAR);
+  queue(DEEP, important);
+  queue(SECOND, (c, among) => !important(c, among));
   // Two rounds of calls for each batch, from the end of the search: a long search leaves the verification its
-  // own time, and a batch the deep model fails on, or answers off the schema, still has the time to ask the
+  // own time, and a batch its model fails on, or answers off the schema, still has the time to ask the
   // other family.
   const verifyBy = budget(clock(), 2 * batches.length, limits.verify, ceiling);
   // Another kind of call: the rungs the search's timeouts took off are tried again.
@@ -976,7 +1003,7 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
         const list = a?.value?.verdicts;
         return Array.isArray(list) ? list : null;
       });
-    const list = (await listed(DEEP)) ?? (await listed(WIDE));
+    const list = (await listed(b.by)) ?? (await listed(WIDE));
     if (!list) return;
     b.judged = true;
     const verdicts = new Map<number, unknown>();
@@ -1158,12 +1185,17 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
         lead === opener ? [] : [...(here.includes(keyOf(lead)) ? [] : [{ path: lead.path, line: lead.line, verified: true }]), { path: opener.path, line: opener.line, title: opener.title, verified: false }];
       // The other side is cited without a title: a finding of the group that sits there is still named when it says
       // something else, or when nobody judged it, unless that side is the very place of the finding the thread speaks for.
-      const said = new Set([...here, ...also.map(keyOf)]);
       const namedBy = (f: Final): Named[] => [{ path: f.path, line: f.line, title: f.title }, ...(f.other ? [f.other] : []), ...(f.also ?? [])];
       for (const p of group.flatMap((f) => (lead.verified && !f.verified ? namedBy(f).map((place) => ({ ...place, verified: false })) : namedBy(f)))) {
-        if (said.has(keyOf(p)) || (other && keyOf(p) === keyOf(other) && (!p.title || (p.title === lead.title && (at === side || p.verified !== false))))) continue;
-        said.add(keyOf(p));
-        also.push(p);
+        if (here.includes(keyOf(p)) || (other && keyOf(p) === keyOf(other) && (!p.title || (p.title === lead.title && (at === side || p.verified !== false))))) continue;
+        // The finding the thread speaks for, whose words it bears.
+        if (keyOf(p) === keyOf(lead) && p.title === lead.title && also.some((q) => keyOf(q) === keyOf(p))) continue;
+        // Two findings that say different things of one place are both named; a place without words adds nothing there.
+        const there = also.filter((q) => keyOf(q) === keyOf(p));
+        if (there.some((q) => !p.title || q.title === p.title)) continue;
+        const bare = there.find((q) => !q.title && q.verified === p.verified);
+        if (bare) also[also.indexOf(bare)] = p;
+        else also.push(p);
       }
       placed.set(keyOf({ path: at.path, line }), { ...rest, path: at.path, line, severity, urgency: Math.min(RANK[severity], RANK[opener.severity]), onAdded: onAdded({ path: at.path, line }), ...(other ? { other } : {}), ...(known ? { known } : {}), ...(also.length > 0 ? { also } : {}) });
       for (const f of group) unjudged.delete(f);
@@ -1188,7 +1220,10 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       const thread = past?.discussions.find((d) => d.url === f.open);
       return f.severity === 'low' || !thread ? [] : placesOf(f).filter((p) => isNewAt(p) && !shows(thread, p.path));
     }),
-    ...threads.flatMap((t) => [...(t.other ? [t.other] : []), ...(t.also ?? [])].filter((p) => p.path !== t.path && isNewAt(p) && !names(commentBody(t), p.path))),
+    ...threads.flatMap((t) => {
+      const text = commentBody(t);
+      return [...(t.other ? [t.other] : []), ...(t.also ?? [])].filter((p) => p.path !== t.path && isNewAt(p) && !names(text, p.path));
+    }),
   ].map((p) => p.path);
   const unread = [...new Set(chunks.flatMap((units, i) => (read.has(i) ? [] : units.map((u) => u.path))))];
 
@@ -1233,19 +1268,21 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       ...(scope
         ? [
             '',
-            `**Suite d’une relecture précédente** : seuls les ${targets.length} fichier(s) qu’elle n’avait pas relus${after !== undefined ? ' (et, sa liste coupée, tous ceux qui la suivaient)' : ''} sont lus ici ; ses remarques restent dans ses propres fils, et une ligne qu’elle a déjà commentée n’en reçoit pas un second.${input.askedBy ? '' : ' La porte de fusion a pu compter la relecture de cette version avant cette suite : ces fils s’ajoutent à la PR comme ceux de n’importe qui, sans relancer la porte (`gh workflow run merge-gate.yml -f pr=<numéro>` la relance).'}`,
+            `**Suite d’une relecture précédente** : seuls les ${targets.length} fichier(s) qu’elle n’avait pas relus${after !== undefined ? ' (et, sa liste coupée, tous ceux qui la suivaient, sauf les inchangés depuis la version relue avant)' : ''} sont lus ici ; ses remarques restent dans ses propres fils, et une ligne qu’elle a déjà commentée n’en reçoit pas un second.${input.askedBy ? '' : ' La porte de fusion a pu compter la relecture de cette version avant cette suite : ces fils s’ajoutent à la PR comme ceux de n’importe qui, sans relancer la porte (`gh workflow run merge-gate.yml -f pr=<numéro>` la relance).'}`,
           ]
         : []),
       '',
       targets.length === 0
         ? scope
           ? 'Rien à relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR.'
+          : past && unchanged.size > 0
+            ? `Rien à relire : aucun des ${unchanged.size} fichier(s) relisibles de cette PR n’a changé depuis la version précédente (\`${past.head.slice(0, 7)}\`), déjà relue.`
           : `Rien à relire : ${g.skipped.length} fichier(s), aucun avec un diff écrit à la main (verrous, build, binaires, fichiers supprimés, ou diff trop gros pour que GitHub le montre).`
         : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input.head.slice(0, 7)}\` · ${finals.length} retenue(s) et ${rejected} écartée(s) à la vérification, ${unverified.length} non vérifiée(s), sur ${candidates.length} candidate(s).`,
       ...(past && targets.length > 0
         ? [
             '',
-            `Une version précédente (\`${past.head.slice(0, 7)}\`) avait été relue : un fil ne s’ouvre que sur du code changé depuis, ou pris comme nouveau (fichier que cette relecture n’avait pas lu, dont une remarque était restée sans fil, touché par le défaut d’un fil qui ne le nomme pas, ou qui ne se compare pas), ou pour un problème important qu’aucun fil n’a signalé.${settled > 0 ? ` ${settled} remarque(s) déjà réglée(s) dans un fil de la PR ne sont pas reposées.` : ''}${merged > 0 ? ` ${merged} doublon(s) regroupé(s) avec la remarque de même cause.` : ''}`,
+            `Une version précédente (\`${past.head.slice(0, 7)}\`) avait été relue${unchanged.size > 0 ? ` : ${unchanged.size} fichier(s) inchangé(s) depuis ne sont pas relus ici, et un fil` : ' : un fil'} ne s’ouvre que sur du code changé depuis, ou pris comme nouveau (fichier que cette relecture n’avait pas lu, dont une remarque était restée sans fil, dont une ligne changée est touchée par le défaut d’un fil qui ne le nomme pas, ou qui ne se compare pas), ou pour un problème important qu’aucun fil n’a signalé.${settled > 0 ? ` ${settled} remarque(s) déjà réglée(s) dans un fil de la PR ne sont pas reposées.` : ''}${merged > 0 ? ` ${merged} doublon(s) regroupé(s) avec la remarque de même cause.` : ''}`,
           ]
         : []),
       ...(unread.length > 0
@@ -1267,8 +1304,8 @@ export async function reviewWithLovable(gh: Api, relay: Relay, input: ReviewInpu
       '<details><summary>Comment cette relecture a été faite</summary>',
       '',
       `- ${targets.length - unread.length} fichier(s) relu(s) sur ${targets.length}, en ${chunks.length} lot(s), avec leur contenu entier quand il tient dans un appel${g.skipped.length > 0 ? ` ; ${g.skipped.length} ignoré(s) : ${skipped}` : ''}.`,
-      `- Recherche : d’abord chaque lot par ${WIDE.label} (${DEEP.label} s’il échoue), pour qu’aucun fichier ne reste sans lecteur — ${read.size} lot(s) lu(s) sur ${chunks.length}, en ${passes} passe(s) ; puis ${DEEP.label} sur chaque lot${cross ? `, une passe transversale ${crossCut ? `sur le début de chaque fichier seulement (${crossCut.percent} % du diff, ${crossCut.per} caractères au plus par fichier : sa taille est bornée)` : 'sur le diff entier'}${crossAnswered ? '' : ' (restée sans réponse)'}` : ''}${comparing.length > 0 ? `, une comparaison entre lots de ce que chacun définit, suppose ou promet (${noted.length} note(s) de ${notedParts} lot(s), ${compared} appel(s) réussi(s) sur ${comparing.length})` : ''} et, tant que le temps le permet, ${SECOND.label} — ${searched} recherche(s) de plus faite(s) sur ${depth.length}${scope ? ' ; une suite ne refait pas de passe transversale' : ''}.`,
-      `- Vérification de chaque candidate contre le code par ${DEEP.label} (${WIDE.label} en secours)${pairs.length > 0 ? ', celles qui opposent deux lots avec le code des deux côtés' : ''}.`,
+      `- Recherche : d’abord chaque lot par ${WIDE.label} (${SECOND.label} s’il échoue), pour qu’aucun fichier ne reste sans lecteur — ${read.size} lot(s) lu(s) sur ${chunks.length}, en ${passes} passe(s) ; puis ${SECOND.label} sur chaque lot${cross ? `, une passe transversale ${crossCut ? `sur le début de chaque fichier seulement (${crossCut.percent} % du diff${unchanged.size > 0 ? ' des fichiers relus' : ''}, ${crossCut.per} caractères au plus par fichier : sa taille est bornée)` : unchanged.size > 0 ? 'sur le diff des fichiers relus' : 'sur le diff entier'}${crossAnswered ? '' : ' (restée sans réponse)'}` : ''}${comparing.length > 0 ? `, une comparaison entre lots de ce que chacun définit, suppose ou promet (${noted.length} note(s) de ${notedParts} lot(s), ${compared} appel(s) réussi(s) sur ${comparing.length})` : ''} — ${searched} recherche(s) de plus faite(s) sur ${depth.length}${scope ? ' ; une suite ne refait pas de passe transversale' : ''}.`,
+      `- Vérification de chaque candidate contre le code par ${DEEP.label} pour les importantes, ${SECOND.label} pour les autres (${WIDE.label} en secours)${between.length > 0 ? ', celles qui opposent deux lots avec le code des deux côtés' : ''}.`,
       `- ${tally.ok} appel(s) réussi(s) sur ${tally.calls}${failures ? ` (échecs : ${failures})` : ''} · ${tally.prompt} jetons lus, ${tally.completion} écrits dont ${tally.reasoning} de raisonnement · ${seconds(clock() - t0)}.`,
       `- Modèles qui ont répondu : ${answered || 'aucun'}.`,
       '',

@@ -46,7 +46,7 @@ describe('a list read from GitHub', () => {
   const list = (...pages: (number | Error)[]) =>
     listAll<number>({
       rest: async (_method: string, path: string) => {
-        const n = Number(/&page=(\d+)$/.exec(path)?.[1]);
+        const n = Number(new URL(path, 'https://api.github.com').searchParams.get('page'));
         const page = pages[n - 1] ?? new Error(`page ${n} is past the end`);
         if (page instanceof Error) throw page;
         return { status: 200, data: Array.from({ length: page }, (_, i) => 100 * (n - 1) + i + 1) };

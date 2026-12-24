@@ -78,9 +78,10 @@ class FakePull implements Api {
     const last = Number(/\blatest:\s*comments\([^)]*\blast:\s*(\d+)/.exec(query)?.[1]);
     if (!last || !holds(answers, 'nodes') || !holds(under(answers, 'nodes'), 'body')) throw new Error('the answers of the threads are not asked for');
     const paged = ['hasPreviousPage', 'startCursor'].every((field) => holds(under(answers, 'pageInfo'), field));
+    const signed = ['__typename', 'login'].every((field) => holds(under(under(answers, 'nodes'), 'author'), field));
     const latest = ({ latest: { nodes } }: RawThread, end = nodes.length) => {
       const start = Math.max(0, end - last);
-      return { nodes: nodes.slice(start, end), ...(paged ? { pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) } } : {}) };
+      return { nodes: nodes.slice(start, end).map((c) => (c && !signed ? { ...c, author: null } : c)), ...(paged ? { pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) } } : {}) };
     };
     if (variables['id'] ? !/\blatest:\s*comments\([^)]*\bbefore:\s*\$before\b/.test(query) : !holds(under(under(query, 'reviewThreads'), 'nodes'), 'id')) throw new Error('the older comments of a thread cannot be asked for');
     const older = this.pages.flat().find((t) => t.id === variables['id']);
@@ -89,7 +90,9 @@ class FakePull implements Api {
     if (fails === 'gone') return { node: null } as T;
     if (older) return { node: { latest: latest(older, Number(variables['before'])) } } as T;
     const i = Number(variables['after'] ?? 0);
-    const pageInfo = { hasNextPage: i + 1 < this.pages.length, endCursor: String(i + 1) };
+    if (i > 0 && i >= this.pages.length) throw new Error('a page of threads asked for after the last');
+    const asked = under(under(query, 'reviewThreads'), 'pageInfo');
+    const pageInfo = { ...(holds(asked, 'hasNextPage') ? { hasNextPage: i + 1 < this.pages.length } : {}), ...(holds(asked, 'endCursor') ? { endCursor: String(i + 1) } : {}) };
     const nodes = (this.pages[i] ?? []).map((t) => ({ ...t, latest: latest(t) }));
     return { repository: { pullRequest: { reviewThreads: { pageInfo, nodes } } } } as T;
   }
@@ -195,7 +198,7 @@ describe('what changed since the version reviewed before', () => {
   const since = async (text: string | null, old: string | Buffer | null, { path = 'src/a.ts', exact = true } = {}) => {
     const gh = new FakePull([]);
     gh.contents = { [`${V1}:${path}`]: old };
-    return changedSince(gh, { head: V1, left: (p) => p === 'src/left.ts' }, path, text === null ? null : { text, exact }, () => undefined);
+    return changedSince(gh, { head: V1, at: null, left: (p) => p === 'src/left.ts' }, path, text === null ? null : { text, exact }, () => undefined);
   };
 
   it('is the lines its two contents tell apart, and every line of a file that cannot be compared', async () => {
