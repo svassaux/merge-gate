@@ -212,6 +212,8 @@ export interface ChunkText {
   part: string;
   /** Every changed file of the pull request, so a call knows what lies outside its part. */
   allFiles: string[];
+  /** Those a review of the earlier version read and that did not change since: shown to no call. */
+  unchanged?: readonly string[];
   files: { path: string; diff: string; content: string | null; part?: string }[];
   /** Absent on the first review of a pull request. */
   earlier?: EarlierText;
@@ -237,6 +239,7 @@ function partText(pr: PullRequestText, chunk: ChunkText, searching: boolean): st
     header(pr),
     ...(chunk.earlier ? [earlierText(chunk.earlier), ...(searching ? [EARLIER_ASK] : [])] : []),
     `Files changed by the pull request (${chunk.allFiles.length}): ${chunk.allFiles.join(', ')}`,
+    ...(chunk.unchanged?.length ? [`Of these, reviewed at the earlier version and unchanged since, so not read again: ${chunk.unchanged.join(', ')}`] : []),
     `This call holds ${chunk.part}. Review these files:`,
     ...files,
   ].join('\n\n');
@@ -258,11 +261,14 @@ Look for:
 
 ${RULES}`;
 
-export function crossPrompt(pr: PullRequestText, diffs: { path: string; diff: string }[], cut: boolean, earlier?: EarlierText): string {
+export function crossPrompt(pr: PullRequestText, diffs: { path: string; diff: string }[], cut: boolean, earlier?: EarlierText, unchanged: readonly string[] = []): string {
   return [
     header(pr),
     ...(earlier ? [earlierText(earlier), EARLIER_ASK] : []),
-    `The whole diff (${diffs.length} files${cut ? ', each cut to fit one call' : ''}; new-file line numbers on the left):`,
+    ...(unchanged.length > 0
+      ? [`Also changed by the pull request, reviewed at that earlier version and unchanged since, so not shown here (a claim, a test or a caller you do not find below may be there: report nothing as missing on that ground alone): ${unchanged.join(', ')}`]
+      : []),
+    `The ${unchanged.length > 0 ? 'diff of the other files' : 'whole diff'} (${diffs.length} files${cut ? ', each cut to fit one call' : ''}; new-file line numbers on the left):`,
     ...diffs.map((d) => `===== FILE ${d.path} =====\n${d.diff}`),
   ].join('\n\n');
 }

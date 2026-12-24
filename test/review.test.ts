@@ -45,12 +45,14 @@ class FakeRepo implements Api {
   /** Statuses the review POST gets in turn; 200 once they run out. */
   reviewAnswers: number[] = [];
   /** Reviews already on the pull request, as GitHub lists them. */
-  existing: { id?: number; user: { login: string; type?: string }; state: string; commit_id?: string; body?: string; author_association?: string }[] = [];
+  existing: { id?: number; user: { login: string; type?: string }; state: string; commit_id?: string; submitted_at?: string; body?: string; author_association?: string }[] = [];
   isPrivate = true;
   /** The real file at `PREVIOUS`; null: not there. */
   before: string | null = null;
   /** Other files, at the head and at `PREVIOUS`. */
   others: Record<string, { head: string; before: string | null }> = {};
+  /** What happened to the pull request, as GitHub lists it; null: it does not. */
+  events: { event: string; created_at: string }[] | null = [];
   /** The review threads of the pull request; null: GitHub does not give them. */
   threads: RawThread[] | null = null;
   /** Review comments already on the pull request, as GitHub lists them. */
@@ -93,6 +95,7 @@ class FakeRepo implements Api {
         : { status: 404, data: null as T };
     }
     if (method === 'GET' && short.startsWith('/pulls/9/reviews')) return ok(paged(this.existing, short));
+    if (method === 'GET' && short.startsWith('/issues/9/events')) return this.events ? ok(paged(this.events, short)) : { status: 403, data: null as T };
     if (method === 'GET' && short.startsWith('/pulls/9/comments')) return ok(paged(this.existingComments, short));
     if (method === 'POST' && short === '/pulls/9/reviews') {
       this.posted.push(body as Posted);
@@ -124,14 +127,14 @@ interface Proposed {
 }
 
 /**
- * A relay whose finders propose `findings` (one model only, the deep one unless `finder` says otherwise, so
+ * A relay whose finders propose `findings` (one model only, the second reader unless `finder` says otherwise, so
  * each is proposed once) and whose verifier keeps every candidate whose title does not say "reject". `fail`
  * throws for a call it names; `onCall` lets a test move its clock as the calls take their time.
  */
 class FakeRelay implements Relay {
   readonly calls: { model: string; effort: string | null; verify: boolean; user: string; system: string; schema: unknown }[] = [];
   findings: Proposed[] = [];
-  finder: string = DEEP.id;
+  finder: string = SECOND.id;
   onCall: () => void = () => undefined;
   fail: (req: JsonRequest, n: number) => RelayError | null = () => null;
   /** What a search answers instead of its findings, call by call: valid JSON off the schema. */
@@ -180,7 +183,7 @@ class FakeRelay implements Relay {
     const candidates = JSON.parse(req.user.slice(req.user.indexOf('[', req.user.indexOf('===== CANDIDATE FINDINGS')))) as (Proposed & { id: number; path: string })[];
     // A candidate whose title or explanation says "passed over" gets no verdict, as a verifier may forget one; one
     // whose title says "no keep" a verdict with neither a yes nor a no.
-    const judged = candidates.filter((c) => !`${c.title} ${c.explanation ?? ''}`.includes('passed over'));
+    const judged = candidates.filter((c) => ![c.title, c.explanation ?? ''].some((text) => text.includes('passed over')));
     const later = (c: Proposed) => (req.schema === VERDICTS_LATER_SCHEMA ? { discussion: this.raisedIn[c.title] ?? 0, ...(c.title.includes('not said settled') ? {} : { settled: this.settles.includes(c.title) }) } : {});
     const verdict = (c: Proposed & { id: number; path: string }) => {
       if (c.title.includes('no keep')) return { ...c, reason: 'traced' };
@@ -215,8 +218,8 @@ describe('the Lovable review', () => {
     assert.match(posted.comments[0]?.body ?? '', /a real defect/);
     assert.match(posted.body, /a minor one/, 'a minor finding goes into the body');
     assert.doesNotMatch(JSON.stringify(posted), /please reject me/);
-    // Every chunk by the two families and the third reader; the lock file is never read.
-    assert.deepEqual(new Set(relay.calls.filter((c) => !c.verify).map((c) => c.model)), new Set([DEEP.id, WIDE.id, SECOND.id]));
+    // Every chunk by the two families, never by the dearest model; the lock file is never read.
+    assert.deepEqual(new Set(relay.calls.filter((c) => !c.verify).map((c) => c.model)), new Set([WIDE.id, SECOND.id]));
     assert.match(posted.body, /pnpm-lock\.yaml/);
     // Named to the models, so that none reports a lock file or a build as not updated (seen on merge-gate #5).
     assert.ok(relay.calls.every((c) => /not shown here .*: pnpm-lock\.yaml \(modified\)/.test(c.user)));
@@ -276,16 +279,16 @@ describe('the Lovable review', () => {
 
   it('asks again one effort lower when a call times out, and starts lower once a model timed out twice', async () => {
     const gh = new FakeRepo();
-    // A second file, so the deep model also reads the whole diff: three of its calls in a row.
+    // A second file, so the second reader also reads the whole diff: three of its calls in a row.
     gh.files.push({ filename: 'src/extra.ts', status: 'added', patch: '@@ -0,0 +1,2 @@\n+export const a = 1;\n+export const b = 2;' });
     const relay = new FakeRelay();
     relay.findings = [{ line: ADDED[0]!, severity: 'high', title: 'a real defect' }];
-    relay.fail = (req) => (req.model === DEEP.id && req.effort === 'high' ? new RelayError('timeout', 524, 'relais 524') : null);
-    // A third file in a chunk of its own: the deep model reads it after its second timeout.
+    relay.fail = (req) => (req.model !== WIDE.id && req.effort === 'high' ? new RelayError('timeout', 524, 'relais 524') : null);
+    // A third file in a chunk of its own: the second reader reads it after its second timeout.
     gh.files.push(filler('src/third.ts', 3));
     const outcome = await review(gh, relay, { ...options, limits: { concurrency: 1, chunk: 3_000 } });
     assert.equal(outcome.kind, 'reviewed');
-    const deep = relay.calls.filter((c) => c.model === DEEP.id).map((c) => `${c.verify ? 'verify' : 'search'}:${c.effort}`);
+    const deep = relay.calls.filter((c) => c.model !== WIDE.id).map((c) => `${c.verify ? 'verify' : 'search'}:${c.effort}`);
     // The pass over the whole diff starts at medium. High times out on the first two chunks, medium answers;
     // after the second timeout every search starts at medium. The verification, smaller calls, starts at the
     // top again.
@@ -718,7 +721,7 @@ describe('the Lovable review compares its parts', () => {
     const whole = (req: { system: string; schema: object }) => req.system.includes('across files') || req.schema === COMPARE_SCHEMA;
     relay.fail = (req) => (whole(req) ? new RelayError('timeout', 524, 'relais 524') : null);
     await review(gh, relay, { ...options, limits: { concurrency: 1, ...SMALL } });
-    const deep = relay.calls.filter((c) => c.model === DEEP.id && !c.verify);
+    const deep = relay.calls.filter((c) => c.model === SECOND.id && !c.verify);
     const efforts = (pick: (c: (typeof deep)[number]) => boolean) => deep.filter(pick).map((c) => c.effort);
     // The cross-file pass and the comparison: medium, then low, each.
     assert.deepEqual(efforts((c) => c.system.includes('across files') || c.system.includes('between its parts')), ['medium', 'low', 'medium', 'low']);
@@ -766,7 +769,7 @@ describe('the Lovable review compares its parts', () => {
 });
 
 describe('the Lovable review reads every file', () => {
-  it('gives every chunk a first reader before any gets a second, and sizes the deep pass to its calls', async () => {
+  it('gives every chunk a first reader before any gets a second, and sizes the second reading to its calls', async () => {
     // garmlink #237 (2026-12-14): 41 chunks, each read by two families in turn; the six minutes ran out on the
     // sixteenth and the files of the other twenty-five were never read, under a review that counted.
     const gh = new FakeRepo();
@@ -780,13 +783,12 @@ describe('the Lovable review reads every file', () => {
     const first = relay.calls.slice(0, 11);
     assert.ok(first.every((c) => c.model === WIDE.id));
     for (let n = 0; n < 11; n++) assert.equal(first.filter((c) => showed(c, n)).length, 1, `file ${n} read once by the first readers`);
-    // Then one round of 45 s for each call of the deep family (each chunk, and the whole diff once), up to
-    // 17 min 15 s, past the ten minutes the depth is sure of: it reads every chunk; the third reader, last in
-    // line, gets no time left.
+    // Then one round of 45 s for each call of the depth (each chunk, and the whole diff once), up to
+    // 17 min 15 s, past the ten minutes it is sure of: the second reader reads every chunk.
     const deep = relay.calls.slice(11);
     assert.equal(deep.length, 12);
-    assert.ok(deep.every((c) => c.model === DEEP.id));
-    for (let n = 0; n < 11; n++) assert.ok(deep.some((c) => showed(c, n) && !c.system.includes('across files')), `file ${n} read by the deep family`);
+    assert.ok(deep.every((c) => c.model === SECOND.id));
+    for (let n = 0; n < 11; n++) assert.ok(deep.some((c) => showed(c, n) && !c.system.includes('across files')), `file ${n} read by the second reader`);
     const body = gh.posted[0]?.body ?? '';
     assert.match(body, /11 fichier\(s\) relu\(s\) sur 11, en 11 lot\(s\)/);
     assert.match(body, /11 lot\(s\) lu\(s\) sur 11, en 1 passe\(s\)/);
@@ -941,7 +943,7 @@ describe('the Lovable review reads every file', () => {
     assert.deepEqual(gh.posted[0]?.comments.map((c) => [c.path, c.line]), [[real.path, ADDED[0]]]);
   });
 
-  it('asks the deep family in the fast one\'s place when it fails, and never asks it twice on a chunk', async () => {
+  it('asks the second reader in the fast one\'s place when it fails, and never asks it twice on a chunk', async () => {
     const gh = new FakeRepo();
     gh.files = Array.from({ length: 3 }, (_, n) => filler(`src/f${n}.ts`, n));
     const relay = new FakeRelay();
@@ -949,15 +951,14 @@ describe('the Lovable review reads every file', () => {
     const outcome = await review(gh, relay, { ...options, limits: { concurrency: 1, ...SMALL } });
     assert.equal(outcome.kind, 'reviewed');
     assert.doesNotMatch(gh.posted[0]?.body ?? '', /Non relus/);
-    const deep = relay.calls.filter((c) => c.model === DEEP.id);
-    // One deep call a chunk (the stand-in), plus the whole diff once; the depth pass skipped what it had read.
+    const deep = relay.calls.filter((c) => c.model === SECOND.id);
+    // One call a chunk (the stand-in), plus the whole diff once; the depth pass skipped what it had read.
     assert.equal(deep.filter((c) => !c.system.includes('across files')).length, 3);
     assert.equal(deep.filter((c) => c.system.includes('across files')).length, 1);
-    assert.equal(relay.calls.filter((c) => c.model === SECOND.id).length, 3);
-    // The count says what was done: three first readers, then the whole diff and three third readers; the three
-    // deep reads skipped are not counted.
+    // The count says what was done: three first readers, then the whole diff; the three reads skipped are not
+    // counted.
     assert.match(gh.posted[0]?.body ?? '', /3 lot\(s\) lu\(s\) sur 3, en 1 passe\(s\)/);
-    assert.match(gh.posted[0]?.body ?? '', /4 recherche\(s\) de plus faite\(s\) sur 7/);
+    assert.match(gh.posted[0]?.body ?? '', /1 recherche\(s\) de plus faite\(s\) sur 4/);
   });
 
   it('names the files nobody could read, and unreadPaths reads exactly those back from the review', async () => {
@@ -1025,7 +1026,7 @@ describe('the Lovable review reads every file', () => {
     gh.files = Array.from({ length: 4 }, (_, n) => filler(`src/f${n}.ts`, n));
     const relay = new FakeRelay();
     let pass = 1;
-    // From the second pass, the fast family fails on the first chunk: the deep one reads it in its place.
+    // From the second pass, the fast family fails on the first chunk: the other one reads it in its place.
     relay.fail = (req) =>
       pass === 1 ? new RelayError('timeout', 524, 'relais 524') : req.model === WIDE.id && showed(req, 0) ? new RelayError('error', 500, 'relais 500') : null;
     let firstOfPass2 = -1;
@@ -1038,23 +1039,46 @@ describe('the Lovable review reads every file', () => {
       limits: { concurrency: 1, ...SMALL },
     });
     assert.deepEqual(outcome.kind === 'reviewed' && [outcome.read, outcome.unread], [4, 0]);
-    // The second pass asks the fast family at its first rung, as the review's first call did, and the deep one too.
+    // The second pass asks the fast family at its first rung, as the review's first call did, and the other one too.
     assert.deepEqual([relay.calls[firstOfPass2]?.model, relay.calls[firstOfPass2]?.effort], [WIDE.id, WIDE.ladder[0]]);
-    const standIn = relay.calls.slice(firstOfPass2).find((c) => c.model === DEEP.id);
-    assert.deepEqual([standIn && showed(standIn, 0), standIn?.effort], [true, DEEP.ladder[0]]);
+    const standIn = relay.calls.slice(firstOfPass2).find((c) => c.model === SECOND.id);
+    assert.deepEqual([standIn && showed(standIn, 0), standIn?.effort], [true, SECOND.ladder[0]]);
   });
 
-  it('asks the deep model to verify even when the search\'s timeouts took its rungs away', async () => {
+  it('asks the second reader to verify even when the search\'s timeouts took its rungs away', async () => {
     const gh = new FakeRepo();
     gh.files = [gh.files[0]!, ...Array.from({ length: 2 }, (_, n) => filler(`src/f${n}.ts`, n))];
     const relay = new FakeRelay();
     relay.finder = WIDE.id;
-    relay.findings = [{ line: ADDED[0]!, severity: 'high', title: 'a real defect' }];
-    // The deep family times out on every search: its second reading of each chunk and the whole diff.
-    relay.fail = (req) => (req.model === DEEP.id && req.schema !== VERDICTS_SCHEMA ? new RelayError('timeout', 524, 'relais 524') : null);
+    relay.findings = [{ line: ADDED[0]!, severity: 'medium', title: 'a real defect' }];
+    // It times out on every search: its reading of each chunk and the whole diff.
+    relay.fail = (req) => (req.model === SECOND.id && req.schema !== VERDICTS_SCHEMA ? new RelayError('timeout', 524, 'relais 524') : null);
     const outcome = await review(gh, relay, { ...options, limits: { concurrency: 1, ...SMALL } });
     assert.equal(outcome.kind, 'reviewed');
-    assert.ok(relay.calls.some((c) => c.verify && c.model === DEEP.id), 'the deep model verified');
+    assert.ok(relay.calls.some((c) => c.verify && c.model === SECOND.id), 'it verified');
+  });
+
+  it('has the dearest model judge the important candidates and nothing else, first, with the lesser ones beside them', async () => {
+    const gh = new FakeRepo();
+    // The first added line with another within three lines, and one far from both.
+    const near = ADDED.find((n) => ADDED.includes(n + 3))!;
+    const [far, farther] = ADDED.filter((n) => n > near + 10) as [number, number];
+    const relay = new FakeRelay();
+    relay.findings = [
+      { line: far, severity: 'medium', title: 'medium alone' },
+      { line: farther, severity: 'low', title: 'low alone' },
+      { line: near, severity: 'high', title: 'important' },
+      { line: near + 3, severity: 'medium', title: 'the same seen as lesser' },
+    ];
+    relay.duplicateOf = { 'the same seen as lesser': 'important' };
+    await review(gh, relay);
+    const judged = (user: string) => (JSON.parse(user.slice(user.indexOf('[', user.indexOf('===== CANDIDATE FINDINGS')))) as Proposed[]).map((c) => c.title);
+    assert.deepEqual(relay.calls.filter((c) => c.verify).map((c) => [c.model, judged(c.user)]), [
+      [DEEP.id, ['important', 'the same seen as lesser']],
+      [SECOND.id, ['medium alone', 'low alone']],
+    ]);
+    assert.ok(relay.calls.every((c) => c.verify || c.model !== DEEP.id), 'it searches nothing');
+    assert.match(gh.posted[0]?.body ?? '', /3 retenue\(s\) et 1 écartée\(s\)/, 'the duplicate is merged');
   });
 
   it('keeps the verification its time before the ceiling, however long the search would run', async () => {
@@ -1153,6 +1177,78 @@ describe('the Lovable review of a later version', () => {
     gh.threads = [];
     return gh;
   };
+
+  /** The content of `filler`'s file, and the same where only its line 21 was otherwise at the version before. */
+  const text = (n: number) => Array.from({ length: 25 }, (_, k) => `export const marker${n}_${k} = ${k};`).join('\n');
+  const elsewhere = (n: number) => text(n).replace(`marker${n}_20 = 20`, `marker${n}_20 = 7`);
+
+  it('reads again only the files changed since, and those the version before left', async () => {
+    const gh = pushedAgain();
+    gh.existing[0]!.body = `${LOVABLE_MARK} head=${PREVIOUS} -->\n${leftLine({ unread: ['src/unread.ts'], unsettled: ['src/unsettled.ts'] })}`;
+    const same = (n: number) => ({ head: text(n), before: text(n) });
+    gh.files = [...gh.files, filler('src/same.ts', 1), filler('src/unread.ts', 2), filler('src/unsettled.ts', 3), filler('src/new.ts', 4), filler('src/changed.ts', 5)];
+    gh.others = { 'src/same.ts': same(1), 'src/unread.ts': same(2), 'src/unsettled.ts': same(3), 'src/new.ts': { head: text(4), before: null }, 'src/changed.ts': { head: text(5), before: elsewhere(5) } };
+    const relay = new FakeRelay();
+    relay.findings = [{ line: CHANGED, severity: 'high', title: 'a real defect' }];
+    const outcome = await review(gh, relay);
+    assert.deepEqual(outcome.kind === 'reviewed' && [outcome.read, outcome.unread], [5, 0]);
+    assert.ok(relay.calls.every((c) => !showed(c, 1)), 'no call shows the one that did not change');
+    const shown = (n: number) => relay.calls.some((c) => !c.verify && showed(c, n));
+    assert.deepEqual([2, 3, 4, 5].map(shown), [true, true, true, true]);
+    const cross = relay.calls.find((c) => c.system.includes('across files'))?.user ?? '';
+    assert.match(cross, /unchanged since, so not shown here [^\n]*: src\/same\.ts\n/, 'the call over the whole says what it does not show');
+    const chunk = relay.calls.find((c) => c.model === WIDE.id)?.user ?? '';
+    assert.match(chunk, /unchanged since, so not read again: src\/same\.ts\n/);
+    assert.match(gh.posted[0]?.body ?? '', /1 fichier\(s\) inchangé\(s\) depuis ne sont pas relus ici/);
+    assert.match(gh.posted[0]?.body ?? '', /5 fichier\(s\) relu\(s\) sur 5/);
+  });
+
+  it('asks nothing when no file changed since, and still posts the review of the version', async () => {
+    const gh = pushedAgain();
+    gh.before = real.content;
+    const relay = new FakeRelay();
+    const outcome = await review(gh, relay);
+    assert.deepEqual(outcome.kind === 'reviewed' && [outcome.read, outcome.unread], [0, 0]);
+    assert.equal(relay.calls.length, 0);
+    assert.ok(gh.posted[0]?.body.startsWith(`${LOVABLE_MARK} head=${HEAD} -->`), 'the gate counts it');
+    assert.match(gh.posted[0]?.body ?? '', /aucun des 1 fichier\(s\) relisibles de cette PR n’a changé depuis la version précédente/);
+  });
+
+  it('reads the unchanged files too when the pull request changed base since, or when GitHub does not say', async () => {
+    const calls = async (events: FakeRepo['events']) => {
+      const gh = pushedAgain();
+      gh.before = real.content;
+      gh.existing[0]!.submitted_at = '2026-12-24T12:00:00Z';
+      gh.events = events;
+      const relay = new FakeRelay();
+      await review(gh, relay);
+      return relay.calls.length > 0;
+    };
+    // The names and the form GitHub answers with (FoodMeUp/melba #173 for the second).
+    assert.equal(await calls([{ event: 'base_ref_changed', created_at: '2026-12-24T13:00:00Z' }]), true);
+    assert.equal(await calls([{ event: 'automatic_base_change_succeeded', created_at: '2026-12-24T11:00:00Z' }]), true, 'while the review ran');
+    assert.equal(await calls([{ event: 'base_ref_changed', created_at: '2026-12-24T08:00:00Z' }, { event: 'head_ref_force_pushed', created_at: '2026-12-24T13:00:00Z' }]), false);
+    assert.equal(await calls(null), true);
+  });
+
+  it('reads a file emptied since', async () => {
+    const gh = pushedAgain();
+    gh.files = [{ filename: 'src/a.ts', status: 'modified', patch: '@@ -1,2 +0,0 @@\n-export const a = 1;\n-export const b = 2;' }];
+    gh.others = { 'src/a.ts': { head: '', before: 'export const a = 1;\nexport const b = 2;\n' } };
+    const relay = new FakeRelay();
+    await review(gh, relay);
+    assert.ok(relay.calls.some((c) => c.user.includes('export const b = 2;')));
+  });
+
+  it('reads in a continuation the files it is told were unread, changed or not, and past the cut of their list only the changed ones', async () => {
+    const gh = pushedAgain();
+    gh.files = [filler('src/a.ts', 1), filler('src/b.ts', 2), filler('src/c.ts', 3)];
+    gh.others = { 'src/a.ts': { head: text(1), before: text(1) }, 'src/b.ts': { head: text(2), before: text(2) }, 'src/c.ts': { head: text(3), before: elsewhere(3) } };
+    const relay = new FakeRelay();
+    const outcome = await reviewWithLovable(gh, relay, { number: 9, head: HEAD, why: 'continuation', only: ['src/a.ts'], after: 'src/a.ts' }, options);
+    assert.deepEqual(outcome.kind === 'reviewed' && outcome.read, 2);
+    assert.deepEqual([1, 2, 3].map((n) => relay.calls.some((c) => showed(c, n))), [true, false, true]);
+  });
 
   it('opens a thread on what changed since, or on an important defect; the rest of the code already read goes to the body', async () => {
     const gh = pushedAgain();
@@ -1431,7 +1527,7 @@ describe('the Lovable review of a later version', () => {
       [[], { 'the lock again': 'the lock again' }],
       [[], { 'the lock again': 99 }],
       [[{ line: READ, severity: 'low', title: 'passed over' }], { 'the lock again': 'passed over' }],
-      [[{ line: READ, severity: 'high', title: 'worse' }], { worse: 'the lock again', 'the lock again': 99 }],
+      [[{ line: CHANGED + 1, severity: 'high', title: 'worse' }], { worse: 'the lock again', 'the lock again': 99 }],
     ];
     for (const [others, duplicateOf] of unjudgedChains) {
       const unjudged = pushedAgain();
@@ -1638,6 +1734,15 @@ describe('the Lovable review of a later version', () => {
       assert.equal(full.length, max);
       assert.equal((await texts(max - bare, true))[i], full);
     }
+    // A place shorter than their count is named where the count would not fit.
+    const short = pushedAgain();
+    short.files = [filler('a.ts', 2), ...short.files];
+    short.others = { 'a.ts': { head: text(2), before: elsewhere(2) } };
+    const brief = new FakeRelay();
+    brief.findings = [{ line: READ, severity: 'medium', title: 'the defect', explanation: 'x'.repeat(1_500 - item.length - ' *Même cause :* `a.ts:3` (d).'.length) }, { path: 'a.ts', line: 3, severity: 'medium', title: 'd' }];
+    brief.duplicateOf = { d: 'the defect' };
+    await review(short, brief);
+    assert.match(short.posted[0]?.body ?? '', /\*Même cause :\* `a\.ts:3` \(d\)\. x+ \*Correctif proposé :\* Fix it\./);
     // An item cut anyway still says there are others.
     assert.match((await texts(1_500, true))[0], /Même cause :\* 1 autre\(s\) endroit\(s\)\. x+…$/);
 
@@ -1645,7 +1750,7 @@ describe('the Lovable review of a later version', () => {
     const long = pushedAgain();
     const deep = `src/${'a'.repeat(600)}.ts`;
     long.files = [filler(deep, 2), ...long.files];
-    long.others = { [deep]: { head: 'x', before: 'x' } };
+    long.others = { [deep]: { head: text(2), before: elsewhere(2) } };
     const relay = new FakeRelay();
     relay.findings = [{ line: READ, severity: 'medium', title: 'the defect' }, { path: deep, line: 5, severity: 'medium', title: 'far down' }, { line: READ_TOO, severity: 'medium', title: 'close by' }];
     relay.duplicateOf = { 'far down': 'the defect', 'close by': 'the defect' };
@@ -1657,7 +1762,7 @@ describe('the Lovable review of a later version', () => {
     const left = async (length: number, change: (gh: FakeRepo) => void = () => undefined) => {
       const gh = pushedAgain();
       gh.files = [...gh.files, filler('src/b.ts', 2)];
-      gh.others = { 'src/b.ts': { head: 'x', before: null } };
+      gh.others = { 'src/b.ts': { head: text(2), before: null } };
       change(gh);
       const relay = new FakeRelay();
       relay.findings = [
@@ -1672,7 +1777,7 @@ describe('the Lovable review of a later version', () => {
     };
     assert.deepEqual(await left(10), [], 'the thread names it');
     assert.deepEqual(await left(8_000), ['src/b.ts']);
-    assert.deepEqual(await left(8_000, (gh) => (gh.others['src/b.ts']!.before = 'x')), [], 'not one that did not change');
+    assert.deepEqual(await left(8_000, (gh) => (gh.others['src/b.ts']!.before = elsewhere(2))), [], 'not one that did not change there');
   });
 
   it('takes for a number made up the finding of another call a duplicate is said to repeat', async () => {
@@ -1881,9 +1986,9 @@ describe('the Lovable review of a later version', () => {
 
   it('opens the thread of a disagreement when either of its two sides changed', async () => {
     const gh = pushedAgain();
-    const text = (n: number) => Array.from({ length: 25 }, (_, k) => `export const marker${n}_${k} = ${k};`).join('\n');
     gh.files = [filler('src/a.ts', 1), filler('src/b.ts', 2), filler('src/c.ts', 3)];
-    gh.others = { 'src/a.ts': { head: text(1), before: text(1) }, 'src/b.ts': { head: text(2), before: text(2) }, 'src/c.ts': { head: text(3), before: text(3).replace('marker3_2 = 2', 'marker3_2 = 7') } };
+    // The three changed, or none would be read again; the first two away from the places cited.
+    gh.others = { 'src/a.ts': { head: text(1), before: elsewhere(1) }, 'src/b.ts': { head: text(2), before: elsewhere(2) }, 'src/c.ts': { head: text(3), before: text(3).replace('marker3_2 = 2', 'marker3_2 = 7') } };
     const relay = new FakeRelay();
     relay.facts = (req) => ['src/a.ts', 'src/b.ts', 'src/c.ts'].flatMap((path, i) => (showed(req, i + 1) ? [{ key: 'TIMEOUT_MS', path, line: 3, fact: `noted by part ${i + 1}` }] : []));
     const side = { severity: 'medium' as const, path: 'src/a.ts' };
@@ -1905,13 +2010,23 @@ describe('the Lovable review of a later version', () => {
     assert.match(cited.posted[0]?.comments[0]?.body ?? '', /^\*\*the other side changed\*\*[\s\S]*`src\/a\.ts:3`\n[\s\S]*Même cause\*\* : `src\/a\.ts:3` \(passed over there, non vérifiée\)\n/);
     // Under the very title of the thread too: a side cited does not say that nobody judged what was found there.
     const titled = pushedAgain();
-    Object.assign(titled, { files: gh.files, others: { ...gh.others, 'src/a.ts': { head: text(1), before: null }, 'src/c.ts': { head: text(3), before: text(3) } } });
+    Object.assign(titled, { files: gh.files, others: { ...gh.others, 'src/a.ts': { head: text(1), before: null }, 'src/c.ts': { head: text(3), before: elsewhere(3) } } });
     relay.findings = [{ path: 'src/c.ts', line: 3, severity: 'high', title: 'the other side changed', explanation: 'passed over' }];
     relay.sameDefect = [['the other side changed']];
     await review(titled, relay, { ...options, limits: { concurrency: 1, ...SMALL } });
     const same = titled.posted[0]?.comments.find((c) => c.body.startsWith('**the other side changed**'));
     assert.equal(same?.path, 'src/a.ts');
     assert.match(same?.body ?? '', /\*\*Autre côté\*\* : `src\/c\.ts:3`\n[\s\S]*Même cause\*\* : `src\/c\.ts:3` \(the other side changed, non vérifiée\)\n/);
+    // Whatever else was found there, and whichever of the two comes first.
+    for (const severity of ['high', 'medium'] as const) {
+      const two = pushedAgain();
+      Object.assign(two, { files: gh.files, others: titled.others });
+      const both = Object.assign(new FakeRelay(), { facts: relay.facts, compared: relay.compared, sameDefect: [['the other side changed', 'seen there']] });
+      both.findings = [...relay.findings, { path: 'src/c.ts', line: 3, severity, title: 'seen there' }];
+      await review(two, both, { ...options, limits: { concurrency: 1, ...SMALL } });
+      const cites = two.posted[0]?.comments.find((c) => c.body.startsWith('**the other side changed**'))?.body.split('**Même cause** : ')[1] ?? '';
+      assert.ok(cites.includes('`src/c.ts:3` (seen there)') && cites.includes('`src/c.ts:3` (the other side changed, non vérifiée)'), `${severity}: ${cites}`);
+    }
     // Not at the place the verifier judged, when the thread sits on the other side.
     const judged = pushedAgain();
     Object.assign(judged, { files: gh.files, others: gh.others });

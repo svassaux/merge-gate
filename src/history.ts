@@ -53,6 +53,8 @@ const why = (error: unknown) => (error instanceof Error ? error.message : String
 
 export interface PreviousVersion {
   head: string;
+  /** When its first review was posted, as GitHub dates it; null when it does not say. */
+  at: string | null;
   /** Whether that version's reviews all left this file unread, or left a finding on it without a verdict, a thread, or its name in that thread. */
   left: (path: string) => boolean;
 }
@@ -61,6 +63,7 @@ interface ListedReview {
   body?: string | null;
   commit_id?: string | null;
   state?: string;
+  submitted_at?: string | null;
   author_association?: string;
   user?: { login?: string; type?: string } | null;
 }
@@ -79,29 +82,30 @@ export async function previousVersion(gh: Api, number: number, head: string, wri
     return null;
   }
   /** Oldest first, as GitHub lists them. */
-  const versions: { head: string; body: string; copilot: boolean }[] = [];
+  const versions: { head: string; at: string | null; body: string; copilot: boolean }[] = [];
   for (const r of list.items) {
     const body = r.body ?? '';
     if (COPILOT_NAMES.includes(r.user?.login ?? '')) {
-      if (r.commit_id && r.state !== 'DISMISSED' && r.state !== 'PENDING' && !COPILOT_READ_NOTHING.test(body)) versions.push({ head: r.commit_id, body, copilot: true });
+      if (r.commit_id && r.state !== 'DISMISSED' && r.state !== 'PENDING' && !COPILOT_READ_NOTHING.test(body)) versions.push({ head: r.commit_id, at: r.submitted_at ?? null, body, copilot: true });
       continue;
     }
     const marked = MARKED.exec(body)?.[1];
-    if (marked && marked === r.commit_id && (await writes(r.user?.type, r.author_association, r.user?.login))) versions.push({ head: marked, body, copilot: false });
+    if (marked && marked === r.commit_id && (await writes(r.user?.type, r.author_association, r.user?.login))) versions.push({ head: marked, at: r.submitted_at ?? null, body, copilot: false });
   }
   const last = versions.filter((v) => v.head !== head).at(-1);
   if (list.missing !== null) log(`Lovable : revues précédentes lues en partie (${list.missing}), ${last ? 'chaque fichier est pris comme nouveau' : 'cette version est relue comme une première'}`);
   if (!last) return null;
   const reviews = versions.filter((v) => v.head === last.head);
+  const at = reviews[0]?.at ?? null;
   const leftBy = reviews.filter((v) => v.copilot).map((v) => copilotSkipped(v.body));
   const ours = reviews.filter((v) => !v.copilot).map((v) => leftOf(v.body));
   /** What the last of them left unread is what all of them did: a continuation reads what the one before left. */
   const unread = ours.at(-1)?.unread;
   const unsettled = ours.map((o) => o?.unsettled);
-  if (list.missing !== null || unsettled.some((paths) => !paths)) return { head: last.head, left: () => true };
+  if (list.missing !== null || unsettled.some((paths) => !paths)) return { head: last.head, at, left: () => true };
   if (unread) leftBy.push((path) => unread.includes(path));
   const open = new Set(unsettled.flatMap((paths) => paths ?? []));
-  return { head: last.head, left: (path) => open.has(path) || leftBy.every((leaves) => leaves(path)) };
+  return { head: last.head, at, left: (path) => open.has(path) || leftBy.every((leaves) => leaves(path)) };
 }
 
 /** The lines of a file changed since the previous version; `all` when that version did not hold it, or left it unread. */
@@ -118,15 +122,37 @@ export async function changedSince(gh: Api, previous: PreviousVersion, path: str
   if (!now?.exact || previous.left(path)) return 'all';
   try {
     const before = await readFile(gh, path, previous.head);
-    return before?.exact ? changedLines(before.text, now.text) : 'all';
+    if (!before?.exact) return 'all';
+    const lines = changedLines(before.text, now.text);
+    // A file emptied has no line left to stand for what was removed.
+    return lines.size === 0 && before.text !== now.text ? 'all' : lines;
   } catch (error) {
     log(`Lovable : ${oneLine(path)} sans comparaison avec la version précédente (${why(error)}), pris comme nouveau`);
     return 'all';
   }
 }
 
+/** The most a review takes before it is posted: it read the pull request that long before its date, at the earliest. */
+const REVIEW_MS = 3 * 3_600_000;
+
+/**
+ * Whether the pull request changed base since the version reviewed at `at`: its diff may then hold files that review
+ * was never shown, the same at both versions. True when GitHub does not say.
+ */
+export async function retargeted(gh: Api, number: number, at: string | null, log: (line: string) => void): Promise<boolean> {
+  try {
+    const { items, missing } = await listAll<{ event?: string; created_at?: string }>(gh, gh.repoPath(`/issues/${number}/events`));
+    if (missing !== null) throw new Error(missing);
+    const from = at === null ? -Infinity : Date.parse(at) - REVIEW_MS;
+    return items.some((e) => (e.event === 'base_ref_changed' || e.event === 'automatic_base_change_succeeded') && !(Date.parse(e.created_at ?? '') < from));
+  } catch (error) {
+    log(`Lovable : changements de branche de base illisibles (${why(error)}), les fichiers inchangés sont relus aussi`);
+    return true;
+  }
+}
+
 /** How far from a changed line a finding still counts as on it: models cite the statement or its neighbour. */
-const NEAR = 3;
+export const NEAR = 3;
 
 export function isNew(since: Since, line: number): boolean {
   if (since === 'all') return true;
@@ -348,6 +374,8 @@ export interface Past {
   head: string;
   /** Per file, what changed since; a file absent from it is new. */
   since: ReadonlyMap<string, Since>;
+  /** Whether it changed base since: a file that did not change may never have been shown to that review. */
+  retargeted: boolean;
   discussions: readonly Discussion[];
 }
 
@@ -366,5 +394,5 @@ export async function pastOf(gh: Api, number: number, previous: PreviousVersion,
   const whole = [...since.values()].filter((s) => s === 'all').length;
   const changed = [...since.values()].filter((s) => s !== 'all' && s.size > 0).length;
   log(`Lovable : version précédente ${head.slice(0, 7)}, ${changed} fichier(s) changé(s) depuis et ${whole} pris comme nouveau(x) sur ${since.size}, ${discussions.length} fil(s) déjà discuté(s)`);
-  return { head, since, discussions };
+  return { head, since, retargeted: await retargeted(gh, number, previous.at, log), discussions };
 }

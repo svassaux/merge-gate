@@ -443,33 +443,48 @@ async function previousVersion(gh, number, head, writes, log) {
   for (const r of list2.items) {
     const body = r.body ?? "";
     if (COPILOT_NAMES.includes(r.user?.login ?? "")) {
-      if (r.commit_id && r.state !== "DISMISSED" && r.state !== "PENDING" && !COPILOT_READ_NOTHING.test(body)) versions.push({ head: r.commit_id, body, copilot: true });
+      if (r.commit_id && r.state !== "DISMISSED" && r.state !== "PENDING" && !COPILOT_READ_NOTHING.test(body)) versions.push({ head: r.commit_id, at: r.submitted_at ?? null, body, copilot: true });
       continue;
     }
     const marked = MARKED.exec(body)?.[1];
-    if (marked && marked === r.commit_id && await writes(r.user?.type, r.author_association, r.user?.login)) versions.push({ head: marked, body, copilot: false });
+    if (marked && marked === r.commit_id && await writes(r.user?.type, r.author_association, r.user?.login)) versions.push({ head: marked, at: r.submitted_at ?? null, body, copilot: false });
   }
   const last = versions.filter((v) => v.head !== head).at(-1);
   if (list2.missing !== null) log(`Lovable : revues pr\xE9c\xE9dentes lues en partie (${list2.missing}), ${last ? "chaque fichier est pris comme nouveau" : "cette version est relue comme une premi\xE8re"}`);
   if (!last) return null;
   const reviews = versions.filter((v) => v.head === last.head);
+  const at = reviews[0]?.at ?? null;
   const leftBy = reviews.filter((v) => v.copilot).map((v) => copilotSkipped(v.body));
   const ours = reviews.filter((v) => !v.copilot).map((v) => leftOf(v.body));
   const unread = ours.at(-1)?.unread;
   const unsettled = ours.map((o) => o?.unsettled);
-  if (list2.missing !== null || unsettled.some((paths) => !paths)) return { head: last.head, left: () => true };
+  if (list2.missing !== null || unsettled.some((paths) => !paths)) return { head: last.head, at, left: () => true };
   if (unread) leftBy.push((path) => unread.includes(path));
   const open = new Set(unsettled.flatMap((paths) => paths ?? []));
-  return { head: last.head, left: (path) => open.has(path) || leftBy.every((leaves) => leaves(path)) };
+  return { head: last.head, at, left: (path) => open.has(path) || leftBy.every((leaves) => leaves(path)) };
 }
 async function changedSince(gh, previous, path, now, log) {
   if (!now?.exact || previous.left(path)) return "all";
   try {
     const before = await readFile(gh, path, previous.head);
-    return before?.exact ? changedLines(before.text, now.text) : "all";
+    if (!before?.exact) return "all";
+    const lines = changedLines(before.text, now.text);
+    return lines.size === 0 && before.text !== now.text ? "all" : lines;
   } catch (error) {
     log(`Lovable : ${oneLine(path)} sans comparaison avec la version pr\xE9c\xE9dente (${why(error)}), pris comme nouveau`);
     return "all";
+  }
+}
+var REVIEW_MS = 3 * 36e5;
+async function retargeted(gh, number, at, log) {
+  try {
+    const { items, missing } = await listAll(gh, gh.repoPath(`/issues/${number}/events`));
+    if (missing !== null) throw new Error(missing);
+    const from = at === null ? -Infinity : Date.parse(at) - REVIEW_MS;
+    return items.some((e) => (e.event === "base_ref_changed" || e.event === "automatic_base_change_succeeded") && !(Date.parse(e.created_at ?? "") < from));
+  } catch (error) {
+    log(`Lovable : changements de branche de base illisibles (${why(error)}), les fichiers inchang\xE9s sont relus aussi`);
+    return true;
   }
 }
 var NEAR = 3;
@@ -615,7 +630,7 @@ async function pastOf(gh, number, previous, since, trust, log) {
   const whole = [...since.values()].filter((s) => s === "all").length;
   const changed = [...since.values()].filter((s) => s !== "all" && s.size > 0).length;
   log(`Lovable : version pr\xE9c\xE9dente ${head.slice(0, 7)}, ${changed} fichier(s) chang\xE9(s) depuis et ${whole} pris comme nouveau(x) sur ${since.size}, ${discussions.length} fil(s) d\xE9j\xE0 discut\xE9(s)`);
-  return { head, since, discussions };
+  return { head, since, retargeted: await retargeted(gh, number, previous.at, log), discussions };
 }
 
 // src/reviewer.ts
@@ -804,6 +819,7 @@ ${f.content}`
     header(pr),
     ...chunk.earlier ? [earlierText(chunk.earlier), ...searching ? [EARLIER_ASK] : []] : [],
     `Files changed by the pull request (${chunk.allFiles.length}): ${chunk.allFiles.join(", ")}`,
+    ...chunk.unchanged?.length ? [`Of these, reviewed at the earlier version and unchanged since, so not read again: ${chunk.unchanged.join(", ")}`] : [],
     `This call holds ${chunk.part}. Review these files:`,
     ...files
   ].join("\n\n");
@@ -822,11 +838,12 @@ Look for:
 - behaviour the diff changes that the description does not mention.
 
 ${RULES}`;
-function crossPrompt(pr, diffs, cut2, earlier) {
+function crossPrompt(pr, diffs, cut2, earlier, unchanged = []) {
   return [
     header(pr),
     ...earlier ? [earlierText(earlier), EARLIER_ASK] : [],
-    `The whole diff (${diffs.length} files${cut2 ? ", each cut to fit one call" : ""}; new-file line numbers on the left):`,
+    ...unchanged.length > 0 ? [`Also changed by the pull request, reviewed at that earlier version and unchanged since, so not shown here (a claim, a test or a caller you do not find below may be there: report nothing as missing on that ground alone): ${unchanged.join(", ")}`] : [],
+    `The ${unchanged.length > 0 ? "diff of the other files" : "whole diff"} (${diffs.length} files${cut2 ? ", each cut to fit one call" : ""}; new-file line numbers on the left):`,
     ...diffs.map((d) => `===== FILE ${d.path} =====
 ${d.diff}`)
   ].join("\n\n");
@@ -998,7 +1015,7 @@ var LovableRelay = class {
 var DEEP = { id: "openai/gpt-6.2-astra", label: "GPT-6.2 astra", ladder: ["high", "medium", "low"] };
 var SECOND = { id: "openai/gpt-6.2-sol", label: "GPT-6.2 sol", ladder: ["high", "medium", "low"] };
 var WIDE = { id: "google/gemini-4-argon", label: "Gemini 4 argon", ladder: ["medium", null] };
-var WHOLE = { ...DEEP, ladder: ["medium", "low"], lane: "whole" };
+var WHOLE = { ...SECOND, ladder: ["medium", "low"], lane: "whole" };
 var LIMITS = {
   chunk: 36e3,
   cross: 9e4,
@@ -1261,16 +1278,21 @@ function placesText(places, max) {
     const said = [...title ? [cut(title, 150)] : [], ...verified === void 0 ? [] : [verified ? "v\xE9rifi\xE9e ici" : "non v\xE9rifi\xE9e"]].join(", ");
     return `\`${path}:${line}\`${said ? ` (${said})` : ""}`;
   });
+  const all = texts.join(" ; ");
+  if (all.length <= max) return all;
+  const others = (n) => `${n} autre(s) endroit(s)`;
+  const counted = others(texts.length).length <= max;
+  const room = counted ? max - others(texts.length).length : max + 3;
   let size = 0;
-  const fitting = texts.filter((text) => size + text.length + 3 <= max && (size += text.length + 3));
-  const more = texts.length - fitting.length;
-  return [...fitting, ...more > 0 ? [`${more} autre(s) endroit(s)`] : []].join(" ; ");
+  const fitting = texts.filter((text) => size + text.length + 3 <= room && (size += text.length + 3));
+  return [...fitting, ...counted ? [others(texts.length - fitting.length)] : []].join(" ; ");
 }
 function within(max, f, written) {
   const alone = written("");
   if (!f.also) return cut(alone, max);
-  const left = max - written(`${f.also.length} autre(s) endroit(s)`).length;
-  return left < 0 && alone.length <= max ? alone : cut(written(placesText(f.also, Math.min(max / 3, left))), max);
+  if (alone.length > max) return cut(written(`${f.also.length} autre(s) endroit(s)`), max);
+  const left = max - (written("-").length - 1);
+  return written(placesText(f.also, Math.min(max / 3, left)));
 }
 function commentBody(f) {
   return within(
@@ -1396,10 +1418,15 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   const g = await gather(gh, input2.number, input2.head, inScope, log);
   if (!g) return { kind: "moved" };
   const { past } = g;
-  const targets2 = g.reviewed.filter((r) => inScope(r.path));
-  const chunks = pack(g.units.filter((u) => inScope(u.path)), limits.chunk);
   const allFiles = g.reviewed.map((r) => r.path);
   const sinceOf = (path) => past?.since.get(path) ?? "all";
+  const unchanged = new Set(allFiles.filter((path) => {
+    const since = sinceOf(path);
+    return past?.retargeted === false && inScope(path) && !scope?.has(path) && since !== "all" && since.size === 0;
+  }));
+  const reads = (path) => inScope(path) && !unchanged.has(path);
+  const targets2 = g.reviewed.filter((r) => reads(r.path));
+  const chunks = pack(g.units.filter((u) => reads(u.path)), limits.chunk);
   const earlier = (paths, max) => {
     if (!past) return null;
     const { text, shown } = discussionSheet(past.discussions, paths, max);
@@ -1410,16 +1437,16 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     return e ? { earlier: e.text } : {};
   };
   const pathsOf = (units) => new Set(units.map((u) => u.path));
-  const chunkTexts = chunks.map((units, i) => ({ part: `part ${i + 1} of ${chunks.length}`, allFiles, files: units, ...told(pathsOf(units)) }));
+  const chunkTexts = chunks.map((units, i) => ({ part: `part ${i + 1} of ${chunks.length}`, allFiles, unchanged: [...unchanged], files: units, ...told(pathsOf(units)) }));
   const session = new Session(relay, clock, log, limits.concurrency);
-  const cross = !scope && g.reviewed.length > 1;
+  const cross = !scope && targets2.length > 1;
   const compare = !scope && chunks.length > 1;
   const notes = /* @__PURE__ */ new Map();
-  log(`Lovable : ${targets2.length} fichier(s) en ${chunks.length} lot(s), ${g.skipped.length} ignor\xE9(s)${scope ? " (suite : les fichiers non relus)" : ""}`);
+  log(`Lovable : ${targets2.length} fichier(s) en ${chunks.length} lot(s), ${g.skipped.length} ignor\xE9(s)${unchanged.size > 0 ? `, ${unchanged.size} inchang\xE9(s) depuis la version pr\xE9c\xE9dente` : ""}${scope ? " (suite : les fichiers non relus)" : ""}`);
   const candidates = [];
   let finders = 0;
   const read = /* @__PURE__ */ new Set();
-  const deepRead = /* @__PURE__ */ new Set();
+  const secondRead = /* @__PURE__ */ new Set();
   const find = (spec, task, system, user, chunk, deadline, schema = FINDINGS_SCHEMA) => async () => {
     const a = await session.ask(spec, task, system, user, schema, deadline);
     const found = a?.value?.findings;
@@ -1430,7 +1457,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     finders++;
     if (chunk !== null) {
       read.add(chunk);
-      if (spec.id === DEEP.id) deepRead.add(chunk);
+      if (spec.id === SECOND.id) secondRead.add(chunk);
       const facts2 = a?.value?.facts;
       if (schema === FINDINGS_FACTS_SCHEMA && Array.isArray(facts2) && !notes.has(chunk)) notes.set(chunk, asNotes(facts2, chunk + 1, new Set(chunks[chunk]?.map((u) => u.path))));
     }
@@ -1450,7 +1477,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     const user = finderPrompt(g.text, c, compare);
     const schema = compare ? FINDINGS_FACTS_SCHEMA : FINDINGS_SCHEMA;
     await find(WIDE, `lot ${i + 1}`, FINDER_SYSTEM, user, i, searchEnd, schema)();
-    if (!read.has(i)) await find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, user, i, searchEnd, schema)();
+    if (!read.has(i)) await find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, user, i, searchEnd, schema)();
     misses = read.has(i) ? 0 : misses + 1;
   };
   let passes = 0;
@@ -1478,21 +1505,21 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
     log(`Lovable : ${noted.length} note(s) de ${notedParts} lot(s) \xE0 comparer en ${comparing.length} appel(s), ${read.size - notes.size} lot(s) lu(s) sans fiche lisible`);
   }
   let compared = 0;
-  const depthBy = budget(clock(), (cross ? 1 : 0) + comparing.length + chunks.length - deepRead.size, limits.find, searchEnd);
+  const depthBy = budget(clock(), (cross ? 1 : 0) + comparing.length + chunks.length - secondRead.size, limits.find, searchEnd);
   const depth = [];
   let crossCut = null;
   let crossAnswered = false;
   if (cross) {
-    const per = Math.floor(limits.cross / g.reviewed.length);
-    const cutDiffs = g.reviewed.some((r) => r.ann.text.length > per);
+    const per = Math.floor(limits.cross / targets2.length);
+    const cutDiffs = targets2.some((r) => r.ann.text.length > per);
     if (cutDiffs) {
-      const total = g.reviewed.reduce((n, r) => n + r.ann.text.length, 0);
-      const shown = g.reviewed.reduce((n, r) => n + Math.min(r.ann.text.length, per), 0);
+      const total = targets2.reduce((n, r) => n + r.ann.text.length, 0);
+      const shown = targets2.reduce((n, r) => n + Math.min(r.ann.text.length, per), 0);
       crossCut = { percent: Math.max(1, Math.floor(100 * shown / total)), per };
     }
-    const diffs = g.reviewed.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}
+    const diffs = targets2.map((r) => ({ path: r.path, diff: r.ann.text.length > per ? `${r.ann.text.slice(0, per)}
 [\u2026 cut]` : r.ann.text }));
-    const call = find(WHOLE, "transversal", CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs, told(new Set(allFiles)).earlier), null, depthBy);
+    const call = find(WHOLE, "transversal", CROSS_SYSTEM, crossPrompt(g.text, diffs, cutDiffs, told(pathsOf(targets2)).earlier, [...unchanged]), null, depthBy);
     depth.push(async () => {
       crossAnswered = await call();
     });
@@ -1506,11 +1533,10 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   });
   chunkTexts.forEach(
     (c, i) => depth.push(async () => {
-      if (deepRead.has(i)) return "skipped";
-      await find(DEEP, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, depthBy)();
+      if (secondRead.has(i)) return "skipped";
+      await find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, depthBy)();
     })
   );
-  chunkTexts.forEach((c, i) => depth.push(find(SECOND, `lot ${i + 1}`, FINDER_SYSTEM, finderPrompt(g.text, c), i, depthBy)));
   const searched = read.size > 0 ? await session.run(depth, depthBy) : 0;
   if (chunks.length > 0 && finders === 0) {
     const failure = session.fatal?.kind === "credits" ? "credits" : session.fatal?.kind === "token" ? "token" : "unavailable";
@@ -1547,30 +1573,35 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
   const keptOf = /* @__PURE__ */ new Map();
   const duplicates = /* @__PURE__ */ new Map();
   const batches = [];
-  for (const [i, list2] of [...byChunk.entries()].sort((a, b) => a[0] - b[0])) {
-    const sorted = list2.sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line);
-    for (let k = 0; k < sorted.length; k += limits.batch) {
-      batches.push({ text: chunkTexts[i], task: `v\xE9rif. lot ${i + 1}`, list: sorted.slice(k, k + limits.batch), judged: false });
-    }
-  }
   const unitAt = (p) => {
     const units = chunks[chunkOf(p)] ?? [];
     return units.find((u) => u.path === p.path && unitLines(u).has(p.line)) ?? units.find((u) => u.path === p.path);
   };
-  const pairs = [];
-  for (const c of between.sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line)) {
-    const need = [unitAt(c), c.other && unitAt(c.other)].filter((u) => u !== void 0);
-    const last = pairs.at(-1);
-    const union = [.../* @__PURE__ */ new Set([...last?.units ?? [], ...need])];
-    if (last && last.list.length < limits.batch && union.reduce((n, u) => n + weight(u), 0) <= 2 * limits.chunk) {
-      last.units = union;
-      last.list.push(c);
-    } else pairs.push({ units: need, list: [c] });
-  }
-  for (const p of pairs) {
-    const files = [...p.units].sort((a, b) => comparePaths(a.path, b.path));
-    batches.push({ text: { part: "the two places each candidate puts side by side", allFiles, files }, task: "v\xE9rif. entre lots", list: p.list, judged: false });
-  }
+  const queue = (by, mine) => {
+    for (const [i, list2] of [...byChunk.entries()].sort((a, b) => a[0] - b[0])) {
+      const sorted = list2.filter((c) => mine(c, list2)).sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line);
+      for (let k = 0; k < sorted.length; k += limits.batch) {
+        batches.push({ text: chunkTexts[i], task: `v\xE9rif. lot ${i + 1}`, list: sorted.slice(k, k + limits.batch), judged: false, by });
+      }
+    }
+    const pairs = [];
+    for (const c of between.filter((b) => mine(b, between)).sort((a, b) => comparePaths(a.path, b.path) || a.line - b.line)) {
+      const need = [unitAt(c), c.other && unitAt(c.other)].filter((u) => u !== void 0);
+      const last = pairs.at(-1);
+      const union = [.../* @__PURE__ */ new Set([...last?.units ?? [], ...need])];
+      if (last && last.list.length < limits.batch && union.reduce((n, u) => n + weight(u), 0) <= 2 * limits.chunk) {
+        last.units = union;
+        last.list.push(c);
+      } else pairs.push({ units: need, list: [c] });
+    }
+    for (const p of pairs) {
+      const files = [...p.units].sort((a, b) => comparePaths(a.path, b.path));
+      batches.push({ text: { part: "the two places each candidate puts side by side", allFiles, files }, task: "v\xE9rif. entre lots", list: p.list, judged: false, by });
+    }
+  };
+  const important = (c, among) => c.severity === "high" || among.some((o) => o.severity === "high" && o.path === c.path && Math.abs(o.line - c.line) <= NEAR);
+  queue(DEEP, important);
+  queue(SECOND, (c, among) => !important(c, among));
   const verifyBy = budget(clock(), 2 * batches.length, limits.verify, ceiling);
   session.fresh();
   const verify = (b) => async () => {
@@ -1583,7 +1614,7 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       const list3 = a?.value?.verdicts;
       return Array.isArray(list3) ? list3 : null;
     });
-    const list2 = await listed(DEEP) ?? await listed(WIDE);
+    const list2 = await listed(b.by) ?? await listed(WIDE);
     if (!list2) return;
     b.judged = true;
     const verdicts = /* @__PURE__ */ new Map();
@@ -1716,12 +1747,15 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       const here = [keyOf(at), keyOf({ path: at.path, line })];
       const other = at === side ? { path: lead.path, line: lead.line } : side && here.includes(keyOf(side)) ? void 0 : side;
       const also = lead === opener ? [] : [...here.includes(keyOf(lead)) ? [] : [{ path: lead.path, line: lead.line, verified: true }], { path: opener.path, line: opener.line, title: opener.title, verified: false }];
-      const said = /* @__PURE__ */ new Set([...here, ...also.map(keyOf)]);
       const namedBy = (f) => [{ path: f.path, line: f.line, title: f.title }, ...f.other ? [f.other] : [], ...f.also ?? []];
       for (const p of group.flatMap((f) => lead.verified && !f.verified ? namedBy(f).map((place) => ({ ...place, verified: false })) : namedBy(f))) {
-        if (said.has(keyOf(p)) || other && keyOf(p) === keyOf(other) && (!p.title || p.title === lead.title && (at === side || p.verified !== false))) continue;
-        said.add(keyOf(p));
-        also.push(p);
+        if (here.includes(keyOf(p)) || other && keyOf(p) === keyOf(other) && (!p.title || p.title === lead.title && (at === side || p.verified !== false))) continue;
+        if (keyOf(p) === keyOf(lead) && p.title === lead.title && also.some((q) => keyOf(q) === keyOf(p))) continue;
+        const there = also.filter((q) => keyOf(q) === keyOf(p));
+        if (there.some((q) => !p.title || q.title === p.title)) continue;
+        const bare = there.find((q) => !q.title && q.verified === p.verified);
+        if (bare) also[also.indexOf(bare)] = p;
+        else also.push(p);
       }
       placed.set(keyOf({ path: at.path, line }), { ...rest2, path: at.path, line, severity, urgency: Math.min(RANK[severity], RANK[opener.severity]), onAdded: onAdded({ path: at.path, line }), ...other ? { other } : {}, ...known ? { known } : {}, ...also.length > 0 ? { also } : {} });
       for (const f of group) unjudged.delete(f);
@@ -1741,7 +1775,10 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       const thread = past?.discussions.find((d) => d.url === f.open);
       return f.severity === "low" || !thread ? [] : placesOf(f).filter((p) => isNewAt(p) && !shows(thread, p.path));
     }),
-    ...threads.flatMap((t) => [...t.other ? [t.other] : [], ...t.also ?? []].filter((p) => p.path !== t.path && isNewAt(p) && !names(commentBody(t), p.path)))
+    ...threads.flatMap((t) => {
+      const text = commentBody(t);
+      return [...t.other ? [t.other] : [], ...t.also ?? []].filter((p) => p.path !== t.path && isNewAt(p) && !names(text, p.path));
+    })
   ].map((p) => p.path);
   const unread = [...new Set(chunks.flatMap((units, i) => read.has(i) ? [] : units.map((u) => u.path)))];
   const tally = session.tally;
@@ -1782,13 +1819,13 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       ],
       ...scope ? [
         "",
-        `**Suite d\u2019une relecture pr\xE9c\xE9dente** : seuls les ${targets2.length} fichier(s) qu\u2019elle n\u2019avait pas relus${after !== void 0 ? " (et, sa liste coup\xE9e, tous ceux qui la suivaient)" : ""} sont lus ici ; ses remarques restent dans ses propres fils, et une ligne qu\u2019elle a d\xE9j\xE0 comment\xE9e n\u2019en re\xE7oit pas un second.${input2.askedBy ? "" : " La porte de fusion a pu compter la relecture de cette version avant cette suite : ces fils s\u2019ajoutent \xE0 la PR comme ceux de n\u2019importe qui, sans relancer la porte (`gh workflow run merge-gate.yml -f pr=<num\xE9ro>` la relance)."}`
+        `**Suite d\u2019une relecture pr\xE9c\xE9dente** : seuls les ${targets2.length} fichier(s) qu\u2019elle n\u2019avait pas relus${after !== void 0 ? " (et, sa liste coup\xE9e, tous ceux qui la suivaient, sauf les inchang\xE9s depuis la version relue avant)" : ""} sont lus ici ; ses remarques restent dans ses propres fils, et une ligne qu\u2019elle a d\xE9j\xE0 comment\xE9e n\u2019en re\xE7oit pas un second.${input2.askedBy ? "" : " La porte de fusion a pu compter la relecture de cette version avant cette suite : ces fils s\u2019ajoutent \xE0 la PR comme ceux de n\u2019importe qui, sans relancer la porte (`gh workflow run merge-gate.yml -f pr=<num\xE9ro>` la relance)."}`
       ] : [],
       "",
-      targets2.length === 0 ? scope ? "Rien \xE0 relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR." : `Rien \xE0 relire : ${g.skipped.length} fichier(s), aucun avec un diff \xE9crit \xE0 la main (verrous, build, binaires, fichiers supprim\xE9s, ou diff trop gros pour que GitHub le montre).` : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input2.head.slice(0, 7)}\` \xB7 ${finals.length} retenue(s) et ${rejected} \xE9cart\xE9e(s) \xE0 la v\xE9rification, ${unverified.length} non v\xE9rifi\xE9e(s), sur ${candidates.length} candidate(s).`,
+      targets2.length === 0 ? scope ? "Rien \xE0 relire : aucun des fichiers non relus ne figure plus dans le diff relisible de cette PR." : past && unchanged.size > 0 ? `Rien \xE0 relire : aucun des ${unchanged.size} fichier(s) relisibles de cette PR n\u2019a chang\xE9 depuis la version pr\xE9c\xE9dente (\`${past.head.slice(0, 7)}\`), d\xE9j\xE0 relue.` : `Rien \xE0 relire : ${g.skipped.length} fichier(s), aucun avec un diff \xE9crit \xE0 la main (verrous, build, binaires, fichiers supprim\xE9s, ou diff trop gros pour que GitHub le montre).` : `**${threads.length - refused.length} remarque(s) en fil** sur \`${input2.head.slice(0, 7)}\` \xB7 ${finals.length} retenue(s) et ${rejected} \xE9cart\xE9e(s) \xE0 la v\xE9rification, ${unverified.length} non v\xE9rifi\xE9e(s), sur ${candidates.length} candidate(s).`,
       ...past && targets2.length > 0 ? [
         "",
-        `Une version pr\xE9c\xE9dente (\`${past.head.slice(0, 7)}\`) avait \xE9t\xE9 relue : un fil ne s\u2019ouvre que sur du code chang\xE9 depuis, ou pris comme nouveau (fichier que cette relecture n\u2019avait pas lu, dont une remarque \xE9tait rest\xE9e sans fil, touch\xE9 par le d\xE9faut d\u2019un fil qui ne le nomme pas, ou qui ne se compare pas), ou pour un probl\xE8me important qu\u2019aucun fil n\u2019a signal\xE9.${settled > 0 ? ` ${settled} remarque(s) d\xE9j\xE0 r\xE9gl\xE9e(s) dans un fil de la PR ne sont pas repos\xE9es.` : ""}${merged > 0 ? ` ${merged} doublon(s) regroup\xE9(s) avec la remarque de m\xEAme cause.` : ""}`
+        `Une version pr\xE9c\xE9dente (\`${past.head.slice(0, 7)}\`) avait \xE9t\xE9 relue${unchanged.size > 0 ? ` : ${unchanged.size} fichier(s) inchang\xE9(s) depuis ne sont pas relus ici, et un fil` : " : un fil"} ne s\u2019ouvre que sur du code chang\xE9 depuis, ou pris comme nouveau (fichier que cette relecture n\u2019avait pas lu, dont une remarque \xE9tait rest\xE9e sans fil, dont une ligne chang\xE9e est touch\xE9e par le d\xE9faut d\u2019un fil qui ne le nomme pas, ou qui ne se compare pas), ou pour un probl\xE8me important qu\u2019aucun fil n\u2019a signal\xE9.${settled > 0 ? ` ${settled} remarque(s) d\xE9j\xE0 r\xE9gl\xE9e(s) dans un fil de la PR ne sont pas repos\xE9es.` : ""}${merged > 0 ? ` ${merged} doublon(s) regroup\xE9(s) avec la remarque de m\xEAme cause.` : ""}`
       ] : [],
       ...unread.length > 0 ? [
         "",
@@ -1805,8 +1842,8 @@ async function reviewWithLovable(gh, relay, input2, opts = {}) {
       "<details><summary>Comment cette relecture a \xE9t\xE9 faite</summary>",
       "",
       `- ${targets2.length - unread.length} fichier(s) relu(s) sur ${targets2.length}, en ${chunks.length} lot(s), avec leur contenu entier quand il tient dans un appel${g.skipped.length > 0 ? ` ; ${g.skipped.length} ignor\xE9(s) : ${skipped}` : ""}.`,
-      `- Recherche : d\u2019abord chaque lot par ${WIDE.label} (${DEEP.label} s\u2019il \xE9choue), pour qu\u2019aucun fichier ne reste sans lecteur \u2014 ${read.size} lot(s) lu(s) sur ${chunks.length}, en ${passes} passe(s) ; puis ${DEEP.label} sur chaque lot${cross ? `, une passe transversale ${crossCut ? `sur le d\xE9but de chaque fichier seulement (${crossCut.percent} % du diff, ${crossCut.per} caract\xE8res au plus par fichier : sa taille est born\xE9e)` : "sur le diff entier"}${crossAnswered ? "" : " (rest\xE9e sans r\xE9ponse)"}` : ""}${comparing.length > 0 ? `, une comparaison entre lots de ce que chacun d\xE9finit, suppose ou promet (${noted.length} note(s) de ${notedParts} lot(s), ${compared} appel(s) r\xE9ussi(s) sur ${comparing.length})` : ""} et, tant que le temps le permet, ${SECOND.label} \u2014 ${searched} recherche(s) de plus faite(s) sur ${depth.length}${scope ? " ; une suite ne refait pas de passe transversale" : ""}.`,
-      `- V\xE9rification de chaque candidate contre le code par ${DEEP.label} (${WIDE.label} en secours)${pairs.length > 0 ? ", celles qui opposent deux lots avec le code des deux c\xF4t\xE9s" : ""}.`,
+      `- Recherche : d\u2019abord chaque lot par ${WIDE.label} (${SECOND.label} s\u2019il \xE9choue), pour qu\u2019aucun fichier ne reste sans lecteur \u2014 ${read.size} lot(s) lu(s) sur ${chunks.length}, en ${passes} passe(s) ; puis ${SECOND.label} sur chaque lot${cross ? `, une passe transversale ${crossCut ? `sur le d\xE9but de chaque fichier seulement (${crossCut.percent} % du diff${unchanged.size > 0 ? " des fichiers relus" : ""}, ${crossCut.per} caract\xE8res au plus par fichier : sa taille est born\xE9e)` : unchanged.size > 0 ? "sur le diff des fichiers relus" : "sur le diff entier"}${crossAnswered ? "" : " (rest\xE9e sans r\xE9ponse)"}` : ""}${comparing.length > 0 ? `, une comparaison entre lots de ce que chacun d\xE9finit, suppose ou promet (${noted.length} note(s) de ${notedParts} lot(s), ${compared} appel(s) r\xE9ussi(s) sur ${comparing.length})` : ""} \u2014 ${searched} recherche(s) de plus faite(s) sur ${depth.length}${scope ? " ; une suite ne refait pas de passe transversale" : ""}.`,
+      `- V\xE9rification de chaque candidate contre le code par ${DEEP.label} pour les importantes, ${SECOND.label} pour les autres (${WIDE.label} en secours)${between.length > 0 ? ", celles qui opposent deux lots avec le code des deux c\xF4t\xE9s" : ""}.`,
       `- ${tally.ok} appel(s) r\xE9ussi(s) sur ${tally.calls}${failures ? ` (\xE9checs : ${failures})` : ""} \xB7 ${tally.prompt} jetons lus, ${tally.completion} \xE9crits dont ${tally.reasoning} de raisonnement \xB7 ${seconds(clock() - t0)}.`,
       `- Mod\xE8les qui ont r\xE9pondu : ${answered || "aucun"}.`,
       "",

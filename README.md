@@ -176,7 +176,7 @@ included quota is spent. Each step spends as much as a relay call allows, many t
 - **Search.** Coverage first, then depth (2026-12-14: on a 41-chunk pull request the old order, two
   families on a chunk before the next, ran out of its six minutes on the sixteenth and left the files of
   the other twenty-five unread). Every chunk gets a first reader before any gets a second: Gemini 4 argon
-  at medium, GPT-6.2 astra at high effort in its place when that fails. With its findings, the first
+  at medium, GPT-6.2 sol at high effort in its place when that fails. With its findings, the first
   reader of each chunk notes up to 12 facts of its part that another part must agree with (a name, key,
   column, setting or route and how the part spells or fills it, a rule kept in two places, what it relies
   on another file for, a promise its prose makes about code elsewhere). The first readers answer to no
@@ -187,19 +187,20 @@ included quota is spent. Each step spends as much as a relay call allows, many t
   effort ladder again, so a burst of timeouts in one pass cannot leave the next ones no effort to ask. The
   search as a whole stops 15 minutes before the ceiling (5 in the gate's own job): that time is the
   verification's. Then the depth, in a time sized to its calls (a
-  round of 90 s per three calls of the deep family, at least 10 minutes from the start): astra on each
-  chunk it has not read, the diff as a whole once for what only shows across files (claims of the
+  round of 90 s per three calls, at least 10 minutes from the start), all by GPT-6.2 sol: the diff as a whole once for what only shows across files (claims of the
   description, a change made on one path and not its twin) — 90,000 characters shared between the files,
   so on a large pull request only the start of each file, which the review's body says with the share of
   the diff it saw —, the parts compared (2026-12-21: on garmlink #279 that pass saw 7 % of the diff, and
-  no call put two parts side by side): astra reads every part's notes, sorted by what they are about and
+  no call put two parts side by side) — it reads every part's notes, sorted by what they are about and
   in calls of 90,000 characters that break between two subjects, for one thing spelled, valued or
-  promised two ways in two parts — then, while that time remains, GPT-6.2 sol
-  on each chunk. A relay that read no chunk at all is asked nothing more. The checklist is the
+  promised two ways in two parts —, then each chunk it has not read. A relay that read no chunk at all is
+  asked nothing more. GPT-6.2 astra, the dearest, searches nothing since 2026-12-24: it read every chunk of
+  every version, and was about 78 % of the 3,400 Lovable credits the reviews spent on the 23rd and 24th. The checklist is the
   workspace's `pr-reviewer` one, calibrated on 622 Copilot threads.
-- **Verification.** Every candidate is checked against the code of its chunk by GPT-6.2 astra, from its
-  top effort again (Gemini in its place when it fails), which keeps it, rejects it or merges duplicates, and writes the
-  final comment; a disagreement between two parts is checked against the code of its two sides, and its
+- **Verification.** Every candidate is checked against the code of its chunk, by GPT-6.2 astra for the important
+  ones — with the lesser ones within 3 lines of them, which may be the same defect —, judged first, and by
+  GPT-6.2 sol for the others (so an important finding and a lesser one of the same defect, further apart, are not merged on a first review), each from its top effort again (Gemini in its place when it fails). The verifier keeps
+  a candidate, rejects it or merges duplicates, and writes the final comment; a disagreement between two parts is checked against the code of its two sides, and its
   thread names the other one (judged apart from its parts' other candidates, it may repeat one of them). Only a verdict that says no rejects: an important candidate left unjudged — time ran
   out, the relay failed, or the verifier passed over it or answered neither yes nor no — still gets its
   thread, said unverified; a medium one is listed in the body. A verification answered off its format
@@ -213,7 +214,7 @@ included quota is spent. Each step spends as much as a relay call allows, many t
   own (60,000 characters each, a mention in them defused outside code so that none asks the app for a
   review or notifies anyone; a comment GitHub refuses stops the rest, said in the log and the review's
   line); the list of
-  unread files is cut instead, and a continuation reads every file after its last. The review starts with
+  unread files is cut instead, and a continuation reads every file after its last, but those unchanged since the version reviewed before. The review starts with
   `<!-- merge-gate:lovable-review head=… -->`, which is how the next run knows which version the relay
   reviewed — a review by the gate token's owner or by the reviewer app's bot only, as anyone can post one
   on a public repository.
@@ -224,6 +225,12 @@ included quota is spent. Each step spends as much as a relay call allows, many t
   points already answered; on the five pull requests measured, half of the threads opened after the first
   review sat on code it had already read). Once a version of the pull request was reviewed, by Copilot or by
   the relay, the review of the next one (`src/history.ts`):
+  - *reads only what changed.* A file where no line changed since that version is shown to no model: the body
+    counts them, and the calls that read code name them; the cross-file pass is skipped when a single file is read. The files the version before left
+    unread, or with a finding left unsettled, and those that cannot be compared are read again whole; so is every file when the pull request changed base meanwhile, as its diff may hold some that version did not. A review
+    asked again to finish the unread files reads those it is given, changed or not. When nothing changed, the
+    review is posted without a call. What this gives up: a defect an unchanged file only has because another
+    one changed is found from the side that changed, or not at all.
   - *remembers.* It reads the review threads of the pull request with their last answers, and which lines
     changed since the version reviewed before, compared file by file at the two versions: GitHub's own
     comparison starts from their common ancestor, which for an amended commit gives back all that commit holds.
@@ -261,9 +268,8 @@ included quota is spent. Each step spends as much as a relay call allows, many t
 
 The relay is Lovable's hosting behind Cloudflare: a call it has not answered in about 126 s never
 will (524). Hence many bounded calls, each one effort lower after a timeout (two timeouts at one effort
-and the next calls of their kind start lower), the calls over the whole pull request — the cross-file
-pass, the comparison — from medium in a kind of their own (2026-12-21, garmlink #279: at high they timed
-out 4 times in 4, and their timeouts took high away from every chunk's deep read), at most three at once in a
+and the next calls of their kind start lower), the calls over the whole pull request — the cross-file pass, the comparison, the grouping — from medium in a kind of their own (2026-12-21, garmlink #279: at high they timed
+out 4 times in 4, and their timeouts took high away from every chunk's second read), at most three at once in a
 review, and at most two reviews at once in the reviewer app (the others wait their turn): six calls at
 the most, a moderate rate as Lovable's terms ask. The verification gets a round of 90 s per three
 batches from the end of the search, at least 12 minutes from the start. No call at all starts past the
@@ -302,10 +308,10 @@ the way Copilot is asked:
 
 The app puts 👀 on the comment that asked, then posts its review a few minutes later; a request that
 arrives while the app is busy with the same pull request waits for that work, and one whose head moved
-during the review reviews the new head. It reviews whatever Copilot did, a work draft included, **once
+during the review reviews the new head. Like any later version's, it reads only the files changed since a version already reviewed, by Copilot or by the app. It reviews whatever Copilot did, a work draft included, **once
 per head** — with its continuations: when the head's latest review of the app names files under « Non
 relus » (the relay failed on them, pass after pass, or the search's time ran out), asking again reads
-those, and every file after the last one listed when GitHub's size limit cut the list (it is in path
+those, and every file changed since the version reviewed before that sorts after the last one listed when GitHub's size limit cut the list (it is in path
 order), in a review of its own mark that says so and skips the whole-diff pass the first one made. A file
 split across chunks is read whole again, so a line a review of the head already holds a thread on gets
 no second one: its finding goes to the body. An asked review that read some files and left others unread

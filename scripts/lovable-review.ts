@@ -7,7 +7,8 @@
 // --unread and nothing left to read, an empty list of each.
 // --unread: read only the files the latest review of the app (lovable-reviewer, or this script run with the
 // same token) on this head left unread, and every file after the cut of a list cut short (what asking the app
-// again does), instead of the whole pull request. Run by a person, so the review is an asked one: Copilot's
+// again does), instead of the whole pull request. Once a version of the pull request was reviewed, by Copilot or by
+// the app, both read only the files changed since, as any later review does. Run by a person, so the review is an asked one: Copilot's
 // review of the pull request does not stop it, and with --post it does not count as the pull request's.
 import { writeFileSync } from 'node:fs';
 import { GitHub, type Response } from '../src/github.ts';
