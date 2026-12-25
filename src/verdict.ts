@@ -1,12 +1,13 @@
 import {
+  CODEX_TIMEOUT_MIN,
   CONTEXT,
   COPILOT_LOGIN,
   COPILOT_TIMEOUT_MIN,
   COPILOT_WORKFLOW,
   RULESET_GRACE_MIN,
   type Check,
+  type CodexFailure,
   type Config,
-  type LovableFailure,
   type Quota,
   type Snapshot,
   type Unreviewed,
@@ -20,35 +21,36 @@ export interface Ci {
   statusPending: boolean;
 }
 
+export type Reviewer = 'copilot' | 'codex' | 'lovable' | 'local';
+
 export type Review =
   /**
-   * This head is reviewed: Copilot's review, or the Lovable relay's in its place. With `missed`, a push after
-   * the pull request's first review that neither Copilot nor the relay could review (`lovable`: why the relay
-   * failed on it, null where it is not installed): the earlier versions' review stands. By `local`, always with
-   * `missed`: neither could review this head, and Claude confirmed a local review of it.
+   * This head is reviewed: Copilot's review, or Codex's in its place (Lovable's, before Codex). With `missed`, a
+   * push after the pull request's first review that neither Copilot nor Codex could review (`codex`: why Codex
+   * failed on it): the earlier versions' review stands. By `local`, always with `missed`: neither could review
+   * this head, and Claude confirmed a local review of it.
    */
-  | { kind: 'done'; by: 'copilot' | 'lovable' | 'local'; missed?: Unreviewed; lovable?: LovableFailure | null }
-  /** A review is due and nobody asked for it. */
-  | { kind: 'due' }
+  | { kind: 'done'; by: Reviewer; missed?: Unreviewed; codex?: CodexFailure | null }
+  /** Copilot's review is due and nobody asked for it. `codex`: Codex already failed on this head. */
+  | { kind: 'due'; codex?: CodexFailure }
   /** Copilot is queued. */
   | { kind: 'waiting' }
   /** `first-review: ruleset` — the ruleset still has time to request the first review. */
   | { kind: 'grace' }
   /**
-   * Copilot cannot review this head, nor can the relay when `lovable` is set. No version before it was
-   * reviewed: the gate marks the pull request ready without a review, its status in failure, so that a branch
-   * protection requiring it refuses the merge, until a local review of it is confirmed. `later`: an earlier version was, and where the relay cannot
-   * review this one either, decide() keeps that earlier review (`done` with `missed`).
+   * Copilot cannot review this head, nor can Codex when `codex` is set. No version before it was reviewed: the
+   * gate marks the pull request ready without a review, its status in failure, so that a branch protection
+   * requiring it refuses the merge, until a local review of it is confirmed. `later`: an earlier version was, and
+   * where Codex cannot review this one either, decide() keeps that earlier review (`done` with `missed`).
    */
-  | { kind: 'unreviewed'; reason: Unreviewed; lovable: LovableFailure | null; later?: boolean }
+  | { kind: 'unreviewed'; reason: Unreviewed; codex: CodexFailure | null; later?: boolean }
   /**
-   * Copilot cannot review this head and the Lovable relay will, once the CI is not red and no thread is open:
-   * every version, the first and each one pushed after (owner's rule, 2026-12-21: Copilot out of credits is
-   * precisely when the relay reviews).
+   * Copilot cannot review this head and Codex is to be asked, once the CI is not red and no thread is open:
+   * every version, the first and each one pushed after (owner's rule, 2026-12-21).
    */
-  | { kind: 'lovable'; reason: Unreviewed }
-  /** Another run of the gate is having the relay review this head: none starts a second one. */
-  | { kind: 'relaying'; reason: Unreviewed };
+  | { kind: 'codex'; reason: Unreviewed }
+  /** Codex was asked for this head and has not answered. */
+  | { kind: 'codex-asked'; reason: Unreviewed };
 
 export interface Status {
   state: 'pending' | 'success' | 'failure';
@@ -60,14 +62,16 @@ export interface Plan {
   label: 'add' | 'remove' | null;
   draft: 'to-draft' | 'to-ready' | null;
   request: boolean;
+  /** Ask Codex for a review of this head, and why Copilot gives none. */
+  askCodex: Unreviewed | null;
   status: Status | null;
   /** Record that this head goes without a review, and why; `later` when an earlier version was reviewed. */
-  note: { reason: Unreviewed; lovable: LovableFailure | null; later: boolean } | null;
+  note: { reason: Unreviewed; codex: CodexFailure | null; later: boolean } | null;
   /** Where the review stands once the quota is read: what the gate acts on. */
   review: Review;
   /**
-   * Keep the variable that wakes the scheduled sweep. Copilot's review raises no event the gate can run on,
-   * and neither does a commit status such as a deployment's.
+   * Keep the variable that wakes the scheduled sweep. Neither Copilot's review nor Codex's raises an event the
+   * gate can run on, and neither does a commit status such as a deployment's.
    */
   awaiting: boolean;
 }
@@ -80,11 +84,14 @@ export const REASONS: Record<Unreviewed, string> = {
   timeout: `Copilot n’a pas rendu sa revue en ${COPILOT_TIMEOUT_MIN} min`,
 };
 
-export const LOVABLE_REASONS: Record<LovableFailure, string> = {
-  credits: 'crédits Lovable épuisés',
-  token: 'jeton du relais Lovable refusé',
-  unavailable: 'relais Lovable sans réponse',
+export const CODEX_REASONS: Record<CodexFailure, string> = {
+  limit: 'limite Codex de l’abonnement atteinte',
+  refused: 'Codex non relié à ce dépôt',
+  error: 'erreur de Codex',
+  timeout: `Codex muet depuis ${CODEX_TIMEOUT_MIN} min`,
 };
+
+const NAMES: Record<Exclude<Reviewer, 'local'>, string> = { copilot: 'Copilot', codex: 'Codex', lovable: 'Lovable' };
 
 /** A commit status description holds at most 140 characters. */
 const DESCRIPTION_MAX = 140;
@@ -142,67 +149,55 @@ function minutesSince(iso: string, now: Date): number {
   return (now.getTime() - Date.parse(iso)) / 60_000;
 }
 
-/**
- * How long the gate's "Lovable relit" status stands for a review in flight: the job's timeout
- * (`timeout-minutes` in .github/workflows/gate.yml), past which the run that wrote it is dead.
- */
-export const LOVABLE_RUN_MIN = 20;
-
-const relayingText = (reason: Unreviewed) => `Lovable relit (${REASONS[reason]})`;
-const lovableLaterText = (reason: Unreviewed) => `relecture Lovable à venir (${REASONS[reason]})`;
-
-/**
- * The reason a run is having the relay review this head right now, read off the status it wrote
- * before starting; null when none is. Without it, the sweep — whose runs share no concurrency group
- * with the pull request's — would start a second review of the head while the first runs.
- */
-function relaying(s: Snapshot, now: Date): Unreviewed | null {
-  const st = s.gateStatus;
-  if (st?.state !== 'pending' || !st.at || minutesSince(st.at, now) >= LOVABLE_RUN_MIN) return null;
-  return (Object.keys(REASONS) as Unreviewed[]).find((reason) => st.description.includes(relayingText(reason))) ?? null;
-}
-
-/** Some version of the pull request was reviewed, by Copilot or by the relay in its place. */
-function reviewedBefore(s: Snapshot): boolean {
-  return s.copilotReviews.length > 0 || s.lovableReview !== null;
+/** Who reviewed some version of the pull request: Copilot first, else whoever stood in for it. */
+function reviewedBefore(s: Snapshot): Exclude<Reviewer, 'local'> | null {
+  return s.copilotReviews.length > 0 ? 'copilot' : s.codexReview ? 'codex' : s.lovableReview ? 'lovable' : null;
 }
 
 /**
- * The head goes without Copilot's review: the relay reviews it where it is installed and has not failed on
- * it, whichever version it is (decide()). Where it cannot, the pull request's first review takes a failure
- * status until a local review is confirmed (decide()), and a later push keeps the review its earlier versions had: the status stays a success, a note
- * saying which version went unread and why.
+ * The head goes without Copilot's review: Codex is asked, whichever version it is, unless it failed on it
+ * (decide()). Where it did, the pull request's first review takes a failure status until a local review is
+ * confirmed (decide()), and a later push keeps the review its earlier versions had: the status stays a success,
+ * a note saying which version went unread and why.
  */
-export function withoutReview(s: Snapshot, reason: Unreviewed, lovable: LovableFailure | null): Review {
-  return reviewedBefore(s) ? { kind: 'unreviewed', reason, lovable, later: true } : { kind: 'unreviewed', reason, lovable };
+export function withoutReview(s: Snapshot, reason: Unreviewed, codex: CodexFailure | null): Review {
+  return reviewedBefore(s) ? { kind: 'unreviewed', reason, codex, later: true } : { kind: 'unreviewed', reason, codex };
+}
+
+/** Who reviewed this very head, if anyone. */
+function reviewerOf(s: Snapshot): Exclude<Reviewer, 'local'> | null {
+  if (s.copilotReviews.some((r) => r.commit === s.head)) return 'copilot';
+  if (s.codexReview?.commit === s.head) return 'codex';
+  return s.lovableReview?.commit === s.head ? 'lovable' : null;
 }
 
 /**
- * Where the head stands with Copilot. Copilot reviews every pushed version once (owner's rule, 2026-12-16):
- * a review is due while the head has none of its own, those answering threads included.
+ * Where the head stands with its review. Copilot reviews every pushed version once (owner's rule, 2026-12-16):
+ * a review is due while the head has none of its own, those answering threads included. Codex stands in for it.
  */
 export function reviewState(s: Snapshot, cfg: Config, now: Date): Review {
-  const byCopilot = s.copilotReviews.some((r) => r.commit === s.head);
-  // The relay's review stands for Copilot's on the head it read.
-  if (byCopilot || s.lovableReview?.commit === s.head) return { kind: 'done', by: byCopilot ? 'copilot' : 'lovable' };
+  const by = reviewerOf(s);
+  if (by) return { kind: 'done', by };
   // Returned above: a request still queued on a head already reviewed — a duplicate — holds nothing.
-  // Then: a run reviewing this head through the relay stands whatever else the pull request says —
-  // Copilot still queued past its timeout, or a note — or another run would start a second review.
-  const inFlight = relaying(s, now);
-  if (inFlight) return { kind: 'relaying', reason: inFlight };
   const noted = s.note?.head === s.head ? s.note : null;
+  const asked = s.codexRequest;
+  const failure = asked ? (asked.failure ?? (minutesSince(asked.askedAt, now) >= CODEX_TIMEOUT_MIN ? 'timeout' : null)) : (noted?.codex ?? null);
+  // Codex asked and not answered yet stands whatever else the pull request says — Copilot still queued past
+  // its timeout, or a note.
+  if (asked && !failure) return { kind: 'codex-asked', reason: asked.reason };
   if (s.copilotQueued) {
     const since = s.copilotRequestedAt ?? s.labeledAt;
-    if (since && minutesSince(since, now) >= COPILOT_TIMEOUT_MIN) return withoutReview(s, 'timeout', noted?.lovable ?? null);
+    if (since && minutesSince(since, now) >= COPILOT_TIMEOUT_MIN) return withoutReview(s, 'timeout', failure);
     return { kind: 'waiting' };
   }
   // A later version's timeout holds while a request is stuck in the queue: once none is, this head is asked.
-  if (noted && !(noted.later && noted.reason === 'timeout')) return withoutReview(s, noted.reason, noted.lovable);
+  const reason = noted?.reason ?? asked?.reason;
+  if (reason && !(reason === 'timeout' && reviewedBefore(s))) return withoutReview(s, reason, failure);
   // The ruleset asks for the first review only, when the pull request leaves draft: later pushes are the gate's.
   if (cfg.firstReview === 'ruleset' && !reviewedBefore(s)) {
     if (!s.labeledAt || minutesSince(s.labeledAt, now) < RULESET_GRACE_MIN) return { kind: 'grace' };
   }
-  return { kind: 'due' };
+  return failure ? { kind: 'due', codex: failure } : { kind: 'due' };
 }
 
 /** The gate asks Copilot only when a review is due, no thread is open and the CI is not red. */
@@ -219,15 +214,12 @@ function plural(n: number, one: string, many: string): string {
 }
 
 /**
- * What to do with the pull request. `quota` is read only when a request is wanted; `null` means
- * unknown, and an unknown quota never stops a request. With `lovable`, a head Copilot cannot review goes to
- * the relay, whichever version of the pull request it is, and Copilot's paid overage is not spent: the first
- * version instead of opening unreviewed, a later one instead of opening on an earlier version's review.
- * `relayFree` false: this run has already had the relay review another pull request, so this one
- * waits for a later run, held and awaited, its status saying the review is still to come.
+ * What to do with the pull request. `quota` is read only when a request is wanted; `null` means unknown, and an
+ * unknown quota never stops a request. A head Copilot cannot review goes to Codex, whichever version of the pull
+ * request it is, and Copilot's paid overage is not spent.
  */
-export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null, lovable = false, relayFree = true): Plan {
-  const nothing = { label: null, draft: null, request: false, note: null, awaiting: false, review } as const;
+export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null): Plan {
+  const nothing = { label: null, draft: null, request: false, askCodex: null, note: null, awaiting: false, review } as const;
   if (!s.open) return { kind: 'closed', ...nothing, status: null };
   if (s.draft && !s.labeled) {
     return {
@@ -240,34 +232,32 @@ export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null,
   let r = review;
   let request = false;
   if (wantsRequest(s, ci, r)) {
-    // A later version's timeout note no longer holds once nothing is queued, but the relay's failure it
-    // records still stands: the relay is not asked again on that head.
-    const failed = s.note?.head === s.head ? s.note.lovable : null;
+    // A later version's timeout no longer holds once nothing is queued, but Codex's failure on this head still
+    // stands: it is not asked again.
+    const failed = r.kind === 'due' ? (r.codex ?? null) : null;
     if (quota?.exhausted) r = withoutReview(s, 'quota', failed);
-    else if (lovable && quota?.overage) r = withoutReview(s, 'overage', failed);
+    else if (quota?.overage) r = withoutReview(s, 'overage', failed);
     else {
       request = true;
       r = { kind: 'waiting' };
     }
   }
-  // The relay has not tried this head yet: it reviews instead of the pull request opening unreviewed, the
-  // first version or a later one.
-  if (lovable && r.kind === 'unreviewed' && r.lovable === null) r = { kind: 'lovable', reason: r.reason };
+  // Codex has not tried this head yet: it reviews instead of the pull request opening unreviewed.
+  if (r.kind === 'unreviewed' && r.codex === null) r = { kind: 'codex', reason: r.reason };
   // Neither could review this head, and a local review of this very head was confirmed. Only here, once both
-  // had their turn: a confirmation never spares the head a review Copilot or the relay can still write.
-  if (r.kind === 'unreviewed' && s.localReview) r = { kind: 'done', by: 'local', missed: r.reason, lovable: r.lovable };
+  // had their turn: a confirmation never spares the head a review Copilot or Codex can still write.
+  if (r.kind === 'unreviewed' && s.localReview) r = { kind: 'done', by: 'local', missed: r.reason, codex: r.codex };
   // A later version neither could review keeps the review an earlier one had.
-  if (r.kind === 'unreviewed' && r.later) {
-    r = { kind: 'done', by: s.copilotReviews.length > 0 ? 'copilot' : 'lovable', missed: r.reason, lovable: r.lovable };
-  }
+  const before = reviewedBefore(s);
+  if (r.kind === 'unreviewed' && before) r = { kind: 'done', by: before, missed: r.reason, codex: r.codex };
   const missed =
     r.kind === 'unreviewed'
-      ? { reason: r.reason, lovable: r.lovable, later: false }
+      ? { reason: r.reason, codex: r.codex, later: false }
       : r.kind === 'done' && r.missed
-        ? { reason: r.missed, lovable: r.lovable ?? null, later: reviewedBefore(s) }
+        ? { reason: r.missed, codex: r.codex ?? null, later: before !== null }
         : null;
   const note =
-    missed && (s.note?.head !== s.head || s.note.reason !== missed.reason || s.note.lovable !== missed.lovable || s.note.later !== missed.later) ? missed : null;
+    missed && (s.note?.head !== s.head || s.note.reason !== missed.reason || s.note.codex !== missed.codex || s.note.later !== missed.later) ? missed : null;
 
   if (ci.state === 'green' && s.unresolvedThreads === 0 && (r.kind === 'done' || r.kind === 'unreviewed')) {
     return {
@@ -275,6 +265,7 @@ export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null,
       label: s.labeled ? 'remove' : null,
       draft: s.draft ? 'to-ready' : null,
       request: false,
+      askCodex: null,
       note,
       awaiting: false,
       review: r,
@@ -285,23 +276,20 @@ export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null,
         r.kind === 'unreviewed'
           ? {
               state: 'failure',
-              description: clip(`NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` · ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ''}`),
+              description: clip(`NON relue par Copilot : ${REASONS[r.reason]}${r.codex ? ` · ni par Codex : ${CODEX_REASONS[r.codex]}` : ''}`),
             }
           : r.missed && r.by === 'local'
             ? { state: 'success', description: clip(`Prête — CI verte, aucun fil ouvert · relue en local par Claude (${REASONS[r.missed]})`) }
-          : r.missed
-            ? {
-                state: 'success',
-                // Both reasons would pass the 140 characters: the note names them.
-                description: clip(
-                  r.lovable
-                    ? 'Prête — CI verte, aucun fil ouvert · relue sur une version précédente, celle-ci ni par Copilot ni par Lovable'
-                    : `Prête — CI verte, aucun fil ouvert · relue sur une version précédente (${REASONS[r.missed]})`,
-                ),
-              }
-            : r.by === 'lovable'
-              ? { state: 'success', description: 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert' }
-              : { state: 'success', description: 'Prête — CI verte, relue par Copilot, aucun fil ouvert' },
+            : r.missed || r.by === 'local'
+              ? {
+                  state: 'success',
+                  // Both reasons would pass the 140 characters: the note names them.
+                  description: 'Prête — CI verte, aucun fil ouvert · relue sur une version précédente, celle-ci ni par Copilot ni par Codex',
+                }
+              : {
+                  state: 'success',
+                  description: `Prête — CI verte, relue par ${NAMES[r.by]}${r.by === 'copilot' ? '' : ' à la place de Copilot'}, aucun fil ouvert`,
+                },
     };
   }
 
@@ -318,35 +306,25 @@ export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null,
   if (r.kind === 'waiting') parts.push(request ? 'revue Copilot demandée' : 'Copilot relit');
   if (r.kind === 'grace') parts.push('attend la revue Copilot du ruleset');
   if (r.kind === 'unreviewed') parts.push(`sans revue Copilot (${REASONS[r.reason]})`);
-  // The gate runs the relay's review in this very run when nothing is for the author to fix and the
-  // run has not had it review another pull request already.
-  if (r.kind === 'lovable') parts.push(authorMustAct || !relayFree ? lovableLaterText(r.reason) : relayingText(r.reason));
-  if (r.kind === 'relaying') parts.push(relayingText(r.reason));
+  // Asked in this very run when nothing is for the author to fix first.
+  const askCodex = r.kind === 'codex' && !authorMustAct ? r.reason : null;
+  if (r.kind === 'codex') parts.push(askCodex ? `Codex relit (${REASONS[r.reason]})` : `relecture Codex à venir (${REASONS[r.reason]})`);
+  if (r.kind === 'codex-asked') parts.push(`Codex relit (${REASONS[r.reason]})`);
   if (ci.state === 'pending') parts.push(`CI en cours : ${ci.pending.join(', ')}`);
   return {
     kind: 'hold',
     label: s.labeled ? null : 'add',
     draft: s.draft ? null : 'to-draft',
     request,
+    askCodex,
     note,
     review: r,
-    // A run that dies during the relay's review leaves the sweep to start it again.
     awaiting:
       r.kind === 'waiting' ||
       r.kind === 'grace' ||
-      r.kind === 'relaying' ||
-      (r.kind === 'lovable' && !authorMustAct) ||
+      r.kind === 'codex-asked' ||
+      askCodex !== null ||
       (ci.state === 'pending' && ci.statusPending),
-    // While another run has the relay review the head, its status is the lock other runs read, stamped
-    // with its time: left as it is, or a red CI rewritten as a failure would hide the review in flight.
-    status:
-      r.kind === 'relaying'
-        ? null
-        : { state: authorMustAct ? 'failure' : 'pending', description: clip(`Gardée en brouillon — ${parts.join(' · ')}`) },
+    status: { state: authorMustAct ? 'failure' : 'pending', description: clip(`Gardée en brouillon — ${parts.join(' · ')}`) },
   };
-}
-
-/** The gate has the relay review now: the head is held for it, and nothing is for the author to fix first. */
-export function wantsLovable(s: Snapshot, ci: Ci, plan: Plan): plan is Plan & { review: { kind: 'lovable'; reason: Unreviewed } } {
-  return plan.kind === 'hold' && plan.review.kind === 'lovable' && s.unresolvedThreads === 0 && ci.state !== 'red';
 }

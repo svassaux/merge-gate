@@ -12,7 +12,7 @@ on:
     workflows: [CI]
     types: [completed]
   schedule:
-    # Wakes the gate while a pull request waits on what starts no run it can execute: Copilot's review,
+    # Wakes the gate while a pull request waits on what starts no run it can execute: Copilot's review, Codex's,
     # or a deployment's commit status. The rest of the time the job is skipped, which costs nothing.
     - cron: '*/5 * * * *'
   workflow_dispatch:
@@ -28,5 +28,3 @@ jobs:
       local: true
     secrets:
       GATE_TOKEN: ${{ secrets.GATE_TOKEN }}
-      LOVABLE_RELAY_URL: ${{ secrets.LOVABLE_RELAY_URL }}
-      LOVABLE_RELAY_TOKEN: ${{ secrets.LOVABLE_RELAY_TOKEN }}

@@ -24,10 +24,6 @@ on:
         description: "Copilot's review effort, named on every request the gate makes: `lite`, `balanced`, `max` or `adaptive`."
         type: string
         default: lite
-      reviewer-app:
-        description: "The GitHub App that reviews in Copilot's place outside Actions: the gate labels the pull request `relay-review` and waits for its review. Empty: the gate has the Lovable relay review it itself."
-        type: string
-        default: lovable-reviewer
       local:
         description: Run the action from the caller's checkout instead of the release (this repository's own pull requests).
         type: boolean
@@ -36,14 +32,15 @@ on:
     # `pull_request_target` the caller runs with the default branch's privileges, and the job needs no other.
     secrets:
       GATE_TOKEN:
-        description: A token of the repository owner, whose Copilot credits pay for the reviews (README, Install).
+        description: A token of the repository owner, whose Copilot credits and ChatGPT plan pay for the reviews (README, Install).
         required: true
-      # Both or neither. Handed over, they let the Lovable relay review each pushed version Copilot cannot.
+      # Ignored since Codex took the Lovable relay's place. Still declared: GitHub refuses the call of a
+      # repository that hands over a secret this file does not name, and older callers name these two.
       LOVABLE_RELAY_URL:
-        description: The Lovable relay's address (README, The Lovable review). Never set on a repository that holds customers' data.
+        description: Ignored.
         required: false
       LOVABLE_RELAY_TOKEN:
-        description: The relay's token for this caller.
+        description: Ignored.
         required: false
 
 jobs:
@@ -68,31 +65,24 @@ jobs:
       || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'schedule' && contains(toJSON(vars), 'MERGE_GATE_AWAIT_'))
     runs-on: ubuntu-latest
-    # A run ends in seconds, save the one that has the Lovable relay review a pull request — one a run at
-    # most: it stops starting calls after 12 minutes, and gives a call up after 135 s (the relay's host cuts at ~126 s).
-    timeout-minutes: 20
+    # A run ends in seconds, a minute at most when it waits to see Copilot take its request.
+    timeout-minutes: 10
     steps:
       - if: ${{ !inputs.local }}
         uses: svassaux/merge-gate@v1
         with:
           token: ${{ secrets.GATE_TOKEN }}
-          lovable-relay-url: ${{ secrets.LOVABLE_RELAY_URL }}
-          lovable-relay-token: ${{ secrets.LOVABLE_RELAY_TOKEN }}
           first-review: ${{ inputs.first-review }}
           copilot-effort: ${{ inputs.copilot-effort }}
           required-checks: ${{ inputs.required-checks }}
           ignore-checks: ${{ inputs.ignore-checks }}
-          reviewer-app: ${{ inputs.reviewer-app }}
       - if: ${{ inputs.local }}
         uses: actions/checkout@v4
       - if: ${{ inputs.local }}
         uses: ./
         with:
           token: ${{ secrets.GATE_TOKEN }}
-          lovable-relay-url: ${{ secrets.LOVABLE_RELAY_URL }}
-          lovable-relay-token: ${{ secrets.LOVABLE_RELAY_TOKEN }}
           first-review: ${{ inputs.first-review }}
           copilot-effort: ${{ inputs.copilot-effort }}
           required-checks: ${{ inputs.required-checks }}
           ignore-checks: ${{ inputs.ignore-checks }}
-          reviewer-app: ${{ inputs.reviewer-app }}

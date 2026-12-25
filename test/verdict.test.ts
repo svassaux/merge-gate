@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { Config, Quota, Snapshot, Unreviewed } from '../src/model.ts';
-import { ciVerdict, decide, REASONS, reviewState, wantsLovable } from '../src/verdict.ts';
+import { ciVerdict, decide, REASONS, reviewState } from '../src/verdict.ts';
 import { ago, cfg, check, GREEN, HEAD, held, NOW, OLD, reviewed, snap } from './helpers.ts';
 
 const QUOTA_OK: Quota = { exhausted: false, overage: false, remaining: 1600, overageRemaining: null, resetAt: '2026-11-01T00:00:00.000Z' };
@@ -10,8 +10,8 @@ const QUOTA_OUT: Quota = { exhausted: true, overage: false, remaining: 0, overag
 /** Past the included entitlement, with the paid overage running — as GitHub answered on 2026-11-19. */
 const QUOTA_OVERAGE: Quota = { exhausted: false, overage: true, remaining: -2092, overageRemaining: 5909, resetAt: '2026-12-01T00:00:00.000Z' };
 
-function run(s: Snapshot, quota: Quota | null = QUOTA_OK, c: Config = cfg, lovable = false) {
-  return decide(s, ciVerdict(s.checks, c), reviewState(s, c, NOW), quota, lovable);
+function run(s: Snapshot, quota: Quota | null = QUOTA_OK, c: Config = cfg) {
+  return decide(s, ciVerdict(s.checks, c), reviewState(s, c, NOW), quota);
 }
 
 describe('CI verdict', () => {
@@ -140,7 +140,7 @@ describe('Copilot review', () => {
     assert.deepEqual(reviewState(snap({ copilotQueued: true, copilotRequestedAt: ago(20) }), cfg, NOW), {
       kind: 'unreviewed',
       reason: 'timeout',
-      lovable: null,
+      codex: null,
     });
   });
 
@@ -150,7 +150,7 @@ describe('Copilot review', () => {
 
   it('gives up on a later push queued for 20 minutes, and marks it later', () => {
     const s = snap({ copilotQueued: true, copilotRequestedAt: ago(20), copilotReviews: [reviewed(OLD, 2)] });
-    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'timeout', lovable: null, later: true });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'timeout', codex: null, later: true });
   });
 
   it('holds nothing for a request queued on a head already reviewed — a duplicate', () => {
@@ -159,17 +159,17 @@ describe('Copilot review', () => {
   });
 
   it('takes the recorded verdict for a later push, without asking again', () => {
-    const s = snap({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null, later: false } });
-    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'ignored', lovable: null, later: true });
+    const s = snap({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'ignored', codex: null, later: false } });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'ignored', codex: null, later: true });
   });
 
   it('takes the recorded verdict for this head instead of asking again', () => {
-    const s = snap({ note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null, later: false } });
-    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'ignored', lovable: null });
+    const s = snap({ note: { id: 'IC_1', head: HEAD, reason: 'ignored', codex: null, later: false } });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'unreviewed', reason: 'ignored', codex: null });
   });
 
   it('asks again on a new head after a recorded verdict', () => {
-    assert.equal(reviewState(snap({ note: { id: 'IC_1', head: OLD, reason: 'quota', lovable: null, later: false } }), cfg, NOW).kind, 'due');
+    assert.equal(reviewState(snap({ note: { id: 'IC_1', head: OLD, reason: 'quota', codex: null, later: false } }), cfg, NOW).kind, 'due');
   });
 
   describe('with first-review: ruleset', () => {
@@ -269,33 +269,33 @@ describe('decision', () => {
     assert.equal(plan.kind, 'hold');
   });
 
-  it('opens a later push the credits cannot cover with its status in success, and notes the version left unread', () => {
-    const plan = run(held({ copilotReviews: [reviewed(OLD, 0)] }), QUOTA_OUT);
+  it('opens a later push neither Copilot nor Codex could read with its status in success, and notes the version left unread', () => {
+    const plan = run(held({ copilotReviews: [reviewed(OLD, 0)], codexRequest: { reason: 'quota', askedAt: ago(3), failure: 'limit' } }), QUOTA_OUT);
     assert.equal(plan.request, false);
     assert.equal(plan.kind, 'open');
     assert.equal(plan.status?.state, 'success');
-    assert.match(plan.status?.description ?? '', /relue sur une version précédente \(crédits Copilot épuisés\)/);
-    assert.deepEqual(plan.note, { reason: 'quota', lovable: null, later: true });
+    assert.match(plan.status?.description ?? '', /relue sur une version précédente, celle-ci ni par Copilot ni par Codex$/);
+    assert.deepEqual(plan.note, { reason: 'quota', codex: 'limit', later: true });
   });
 
-  it('says in full, within a status description, that an earlier version was reviewed and why this one was not', () => {
+  it('says in full, within a status description, that an earlier version was reviewed and this one was not', () => {
     for (const reason of Object.keys(REASONS) as Unreviewed[]) {
       // A later timeout holds while the request it timed out on is still queued.
       const queue = reason === 'timeout' ? { copilotQueued: true, copilotRequestedAt: ago(40) } : {};
-      const plan = run(held({ ...queue, copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason, lovable: null, later: true } }));
-      assert.equal(plan.status?.description, `Prête — CI verte, aucun fil ouvert · relue sur une version précédente (${REASONS[reason]})`, reason);
+      const plan = run(held({ ...queue, copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason, codex: 'limit', later: true } }));
+      assert.equal(plan.status?.description, 'Prête — CI verte, aucun fil ouvert · relue sur une version précédente, celle-ci ni par Copilot ni par Codex', reason);
       assert.equal(plan.note, null, reason);
     }
   });
 
   it('rewrites the note of a head first left unreviewed once an earlier version’s review shows up', () => {
-    const plan = run(held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'timeout', lovable: null, later: false } }));
+    const plan = run(held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'quota', codex: 'limit', later: false } }));
     assert.equal(plan.status?.state, 'success');
-    assert.deepEqual(plan.note, { reason: 'timeout', lovable: null, later: true });
+    assert.deepEqual(plan.note, { reason: 'quota', codex: 'limit', later: true });
   });
 
   it('asks for a later head once the request its timeout note waited on has left the queue', () => {
-    const note = { id: 'IC_1', head: HEAD, reason: 'timeout' as const, lovable: null, later: true };
+    const note = { id: 'IC_1', head: HEAD, reason: 'timeout' as const, codex: 'limit' as const, later: true };
     const stuck = run(held({ copilotQueued: true, copilotRequestedAt: ago(40), copilotReviews: [reviewed(OLD, 0)], note }));
     assert.equal(stuck.request, false);
     assert.equal(stuck.status?.state, 'success');
@@ -307,46 +307,34 @@ describe('decision', () => {
     assert.equal(run(held(), null).request, true);
   });
 
-  it('opens without a review when the credits are exhausted — its status in failure, so a branch protection refuses the merge', () => {
-    const plan = run(held(), QUOTA_OUT);
+  it('opens without a review when neither has credits left — its status in failure, so a branch protection refuses the merge', () => {
+    const plan = run(held({ codexRequest: { reason: 'quota', askedAt: ago(3), failure: 'limit' } }), QUOTA_OUT);
     assert.equal(plan.request, false);
+    assert.equal(plan.askCodex, null);
     assert.equal(plan.kind, 'open');
-    assert.deepEqual([plan.draft, plan.label], ['to-ready', 'remove'], 'ready all the same: the gate never waits on Copilot for ever');
-    assert.equal(plan.note?.reason, 'quota');
-    assert.deepEqual(plan.status, { state: 'failure', description: 'NON relue par Copilot : crédits Copilot épuisés' });
+    assert.deepEqual([plan.draft, plan.label], ['to-ready', 'remove'], 'ready all the same: the gate never waits on a bot for ever');
+    assert.deepEqual(plan.note, { reason: 'quota', codex: 'limit', later: false });
+    assert.deepEqual(plan.status, { state: 'failure', description: 'NON relue par Copilot : crédits Copilot épuisés · ni par Codex : limite Codex de l’abonnement atteinte' });
   });
 
-  it('never lets a confirmed local review spare the head a review Copilot or the relay can still write', () => {
+  it('never lets a confirmed local review spare the head a review Copilot or Codex can still write', () => {
     const s = held({ localReview: { url: '' } });
     assert.equal(run(s, QUOTA_OK).request, true);
-    const relay = decide(s, ciVerdict(s.checks, cfg), { kind: 'unreviewed', reason: 'quota', lovable: null }, null, true);
-    assert.deepEqual([relay.kind, relay.review.kind], ['hold', 'lovable']);
-    const flying = decide(s, ciVerdict(s.checks, cfg), { kind: 'relaying', reason: 'quota' }, null, true);
-    assert.deepEqual([flying.kind, flying.review.kind], ['hold', 'relaying']);
-    const both = decide(s, ciVerdict(s.checks, cfg), { kind: 'unreviewed', reason: 'quota', lovable: 'credits' }, null, true);
+    assert.deepEqual([run(s, QUOTA_OUT).kind, run(s, QUOTA_OUT).askCodex], ['hold', 'quota']);
+    const flying = run({ ...s, codexRequest: { reason: 'quota', askedAt: ago(3), failure: null } }, QUOTA_OUT);
+    assert.deepEqual([flying.kind, flying.review.kind], ['hold', 'codex-asked']);
+    const both = run({ ...s, codexRequest: { reason: 'quota', askedAt: ago(3), failure: 'limit' } }, QUOTA_OUT);
     assert.deepEqual([both.kind, both.status?.state, both.note?.later], ['open', 'success', false]);
   });
 
-  it('records the exhausted credits at once, while it still waits for the CI', () => {
-    const plan = run(held({ checks: [check('verify', 'pending')] }), QUOTA_OUT);
+  it('records at once that nobody could review, while it still waits for the CI', () => {
+    const plan = run(held({ checks: [check('verify', 'pending')], codexRequest: { reason: 'quota', askedAt: ago(3), failure: 'limit' } }), QUOTA_OUT);
     assert.deepEqual([plan.kind, plan.note?.reason, plan.request, plan.awaiting], ['hold', 'quota', false, false]);
     assert.match(plan.status?.description ?? '', /sans revue Copilot \(crédits Copilot épuisés\)/);
   });
 
-  it('opens after a review queued for 20 minutes, and records it — its status in failure', () => {
-    const plan = run(held({ copilotQueued: true, copilotRequestedAt: ago(25) }));
-    assert.deepEqual([plan.kind, plan.note?.reason, plan.status?.state], ['open', 'timeout', 'failure']);
-    assert.match(plan.status?.description ?? '', /^NON relue par Copilot : /);
-  });
-
-  it('opens on an ignored request', () => {
-    const s = held();
-    const plan = decide(s, ciVerdict(s.checks, cfg), { kind: 'unreviewed', reason: 'ignored', lovable: null }, QUOTA_OK);
-    assert.deepEqual([plan.kind, plan.note?.reason, plan.request], ['open', 'ignored', false]);
-  });
-
   it('does not record the same verdict twice on one head', () => {
-    const plan = run(held({ note: { id: 'IC_1', head: HEAD, reason: 'quota', lovable: null, later: false } }), QUOTA_OUT);
+    const plan = run(held({ note: { id: 'IC_1', head: HEAD, reason: 'quota', codex: 'limit', later: false } }), QUOTA_OUT);
     assert.equal(plan.kind, 'open');
     assert.equal(plan.note, null);
   });
@@ -364,92 +352,75 @@ describe('decision', () => {
   });
 });
 
-describe('the Lovable relay in Copilot’s place', () => {
-  it('reviews instead of Copilot’s paid overage, holding the pull request meanwhile', () => {
-    const s = held();
-    const plan = run(s, QUOTA_OVERAGE, cfg, true);
-    assert.deepEqual([plan.kind, plan.request, plan.review.kind, plan.note, plan.awaiting], ['hold', false, 'lovable', null, true]);
-    assert.equal(plan.status?.description, 'Gardée en brouillon — Lovable relit (crédits Copilot inclus épuisés, dépassement payant évité)');
-    assert.ok(wantsLovable(s, ciVerdict(s.checks, cfg), plan));
-  });
+describe('Codex in Copilot’s place', () => {
+  const asked = (minAgo: number, failure: 'limit' | 'refused' | 'error' | null = null) => ({ codexRequest: { reason: 'overage' as const, askedAt: ago(minAgo), failure } });
 
-  it('without the relay, still asks Copilot past the included entitlement', () => {
-    assert.equal(run(held(), QUOTA_OVERAGE).request, true);
-  });
-
-  it('reviews when Copilot has nothing left at all, too', () => {
-    const plan = run(held(), QUOTA_OUT, cfg, true);
-    assert.deepEqual([plan.review.kind, plan.review.kind === 'lovable' && plan.review.reason], ['lovable', 'quota']);
-  });
-
-  it('waits for a red CI or an open thread to be dealt with before spending a review on the head', () => {
-    // As for Copilot: the head the author fixes is the one reviewed.
-    for (const s of [held({ checks: [check('verify', 'failure')] }), held({ unresolvedThreads: 1 })]) {
-      const plan = run(s, QUOTA_OVERAGE, cfg, true);
-      assert.doesNotMatch(plan.status?.description ?? '', /Lovable relit/);
-      assert.equal(plan.awaiting, false);
-      assert.equal(wantsLovable(s, ciVerdict(s.checks, cfg), plan), false);
-    }
-    // A head Copilot already failed to review, with the author still to act: the relay's turn comes after.
-    const noted = held({ unresolvedThreads: 1, note: { id: 'IC_1', head: HEAD, reason: 'ignored', lovable: null, later: false } });
-    const plan = run(noted, QUOTA_OVERAGE, cfg, true);
-    assert.match(plan.status?.description ?? '', /relecture Lovable à venir \(demande ignorée/);
-    assert.equal(wantsLovable(noted, ciVerdict(noted.checks, cfg), plan), false);
-  });
-
-  it('opens unreviewed when the relay failed on this head, naming both reasons', () => {
-    const s = held({ note: { id: 'IC_1', head: HEAD, reason: 'overage', lovable: 'credits', later: false } });
-    const plan = run(s, QUOTA_OVERAGE, cfg, true);
-    assert.equal(plan.kind, 'open');
-    assert.equal(plan.note, null, 'the note already says so');
-    assert.equal(plan.status?.state, 'failure');
-    assert.match(plan.status?.description ?? '', /^NON relue par Copilot : .* · ni par Lovable : crédits Lovable épuisés$/);
-  });
-
-  it('counts the relay’s review as the review of the head it read', () => {
-    const s = held({ lovableReview: { commit: HEAD, submittedAt: ago(30) } });
-    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'lovable' });
-    assert.equal(run(s, QUOTA_OVERAGE, cfg, true).status?.description, 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert');
-  });
-
-  it('hands every later push Copilot cannot review to the relay, and holds the pull request for it', () => {
-    for (const earlier of [{ lovableReview: { commit: OLD, submittedAt: ago(30) } }, { copilotReviews: [reviewed(OLD, 0)] }]) {
+  it('is asked instead of Copilot’s paid overage, or when Copilot has nothing left, whichever version it is', () => {
+    for (const earlier of [{}, { lovableReview: { commit: OLD, submittedAt: ago(30) } }, { copilotReviews: [reviewed(OLD, 0)] }, { codexReview: { commit: OLD, submittedAt: ago(30) } }]) {
       for (const [quota, reason] of [[QUOTA_OVERAGE, 'overage'], [QUOTA_OUT, 'quota']] as const) {
-        const s = held(earlier);
-        const plan = run(s, quota, cfg, true);
-        assert.equal(plan.kind, 'hold');
-        assert.equal(plan.request, false, 'Copilot is not asked: its credits are spent');
-        assert.deepEqual(plan.review, { kind: 'lovable', reason });
-        assert.equal(plan.note, null);
-        assert.equal(plan.status?.description, `Gardée en brouillon — Lovable relit (${REASONS[reason]})`);
-        assert.equal(wantsLovable(s, ciVerdict(s.checks, cfg), plan), true);
+        const plan = run(held(earlier), quota);
+        assert.deepEqual([plan.kind, plan.request, plan.askCodex, plan.note, plan.awaiting], ['hold', false, reason, null, true]);
+        assert.equal(plan.status?.description, `Gardée en brouillon — Codex relit (${REASONS[reason]})`);
       }
     }
-    // A later push whose request sat queued past its timeout too: the relay reviews it.
-    const timedOut = held({ copilotReviews: [reviewed(OLD, 0)], copilotQueued: true, copilotRequestedAt: ago(25) });
-    assert.deepEqual(run(timedOut, QUOTA_OK, cfg, true).review, { kind: 'lovable', reason: 'timeout' });
   });
 
-  it('opens a later push the relay failed on too in success, naming both reasons, and never calls the relay on it again', () => {
-    const s = held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'overage', lovable: 'credits', later: true } });
-    const plan = run(s, QUOTA_OVERAGE, cfg, true);
-    assert.equal(plan.kind, 'open');
-    assert.deepEqual(plan.review, { kind: 'done', by: 'copilot', missed: 'overage', lovable: 'credits' });
-    assert.equal(plan.note, null, 'the note already says so');
-    assert.equal(plan.status?.state, 'success');
-    assert.equal(
-      plan.status?.description,
-      'Prête — CI verte, aucun fil ouvert · relue sur une version précédente, celle-ci ni par Copilot ni par Lovable',
-    );
-    // A note written before the relay reviewed every version (no `lovable=`) hands the head to the relay now.
-    const old = held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'quota', lovable: null, later: true } });
-    assert.equal(run(old, QUOTA_OUT, cfg, true).review.kind, 'lovable');
-    // Its timeout note no longer holds once nothing is queued, but the relay's failure it records does: the
-    // head opens on the earlier version's review, the relay not asked again.
-    const timedOut = held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'timeout', lovable: 'credits', later: true } });
-    const again = run(timedOut, QUOTA_OUT, cfg, true);
-    assert.equal(again.request, false);
-    assert.deepEqual(again.review, { kind: 'done', by: 'copilot', missed: 'quota', lovable: 'credits' });
-    assert.equal(wantsLovable(timedOut, ciVerdict(timedOut.checks, cfg), again), false);
+  it('is asked once a request to Copilot sat queued for 20 minutes, or was ignored', () => {
+    for (const earlier of [{}, { copilotReviews: [reviewed(OLD, 0)] }]) {
+      assert.equal(run(held({ ...earlier, copilotQueued: true, copilotRequestedAt: ago(25) })).askCodex, 'timeout');
+      assert.equal(run(held({ ...earlier, copilotQueued: true, copilotRequestedAt: ago(15) })).askCodex, null);
+      const s = held(earlier);
+      assert.equal(decide(s, ciVerdict(s.checks, cfg), { kind: 'unreviewed', reason: 'ignored', codex: null }, QUOTA_OK).askCodex, 'ignored');
+    }
+  });
+
+  it('is asked nothing on a red CI or an open thread: the head the author fixes is the one reviewed', () => {
+    for (const s of [held({ checks: [check('verify', 'failure')] }), held({ unresolvedThreads: 1 })]) {
+      const plan = run(s, QUOTA_OVERAGE);
+      assert.deepEqual([plan.askCodex, plan.request, plan.awaiting], [null, false, false]);
+    }
+    const plan = run(held({ unresolvedThreads: 1, copilotQueued: true, copilotRequestedAt: ago(25) }));
+    assert.equal(plan.askCodex, null);
+    assert.match(plan.status?.description ?? '', /relecture Codex à venir \(/);
+  });
+
+  it('is waited for 20 minutes, never asked twice on a head', () => {
+    const waiting = run(held(asked(19)), QUOTA_OVERAGE);
+    assert.deepEqual([waiting.kind, waiting.askCodex, waiting.request, waiting.awaiting, waiting.note], ['hold', null, false, true, null]);
+    assert.match(waiting.status?.description ?? '', /Codex relit/);
+    const silent = run(held(asked(20)), QUOTA_OVERAGE);
+    assert.deepEqual([silent.kind, silent.askCodex, silent.note], ['open', null, { reason: 'overage', codex: 'timeout', later: false }]);
+  });
+
+  it('opens the pull request unreviewed when it cannot review, naming both reasons', () => {
+    for (const failure of ['limit', 'refused', 'error'] as const) {
+      const plan = run(held(asked(1, failure)), QUOTA_OVERAGE);
+      assert.deepEqual([plan.kind, plan.status?.state, plan.note?.codex], ['open', 'failure', failure]);
+      assert.ok(plan.status!.description.length <= 140);
+      assert.match(plan.status!.description, /^NON relue par Copilot : .* · ni par Codex : /);
+    }
+  });
+
+  it('counts its review as the review of the head it read, even one that lands after its silence', () => {
+    const s = held({ codexReview: { commit: HEAD, submittedAt: ago(1) }, ...asked(40) });
+    assert.deepEqual(reviewState(s, cfg, NOW), { kind: 'done', by: 'codex' });
+    assert.deepEqual(run(s, QUOTA_OVERAGE).status, { state: 'success', description: 'Prête — CI verte, relue par Codex à la place de Copilot, aucun fil ouvert' });
+  });
+
+  it('still counts a review the former Lovable relay wrote on this head', () => {
+    const s = held({ lovableReview: { commit: HEAD, submittedAt: ago(30) } });
+    assert.equal(run(s, QUOTA_OVERAGE).status?.description, 'Prête — CI verte, relue par Lovable à la place de Copilot, aucun fil ouvert');
+  });
+
+  it('is not asked again on a head its note says it failed on, a stale Copilot timeout included', () => {
+    const s = held({ copilotReviews: [reviewed(OLD, 0)], note: { id: 'IC_1', head: HEAD, reason: 'timeout', codex: 'limit', later: true } });
+    const plan = run(s, QUOTA_OUT);
+    assert.deepEqual([plan.kind, plan.request, plan.askCodex], ['open', false, null]);
+    assert.deepEqual(plan.review, { kind: 'done', by: 'copilot', missed: 'quota', codex: 'limit' });
+  });
+
+  it('is asked on a head whose note names no failure of its own: Lovable’s, before it', () => {
+    const s = held({ note: { id: 'IC_1', head: HEAD, reason: 'quota', codex: null, later: false } });
+    assert.equal(run(s, QUOTA_OUT).askCodex, 'quota');
   });
 });
