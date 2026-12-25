@@ -30,6 +30,14 @@ export const ASKED_MARK = '<!-- merge-gate:lovable-asked';
 export const APP_FAILED_MARK = '<!-- lovable-reviewer:failed';
 /** The failure note of an asked review: never APP_FAILED_MARK, which the gate reads as the stand-in's failure. */
 export const ASKED_FAILED_MARK = '<!-- lovable-reviewer:asked-failed';
+/**
+ * Opens the comment by which Claude confirms it reviewed a head locally: it lifts the failure of a head neither
+ * Copilot nor the relay could review (owner's rule, 2026-12-25). Counted only from the gate token's owner.
+ */
+export const LOCAL_MARK = '<!-- merge-gate:local-review';
+/** Around the block the gate keeps at the top of a pull request's description while no bot reviewed its head. */
+export const HEADER_OPEN = '<!-- merge-gate:header -->';
+export const HEADER_CLOSE = '<!-- /merge-gate:header -->';
 /** The heading of the list of files no model read, which `unreadPaths` finds a review's unread files by. */
 export const UNREAD_HEADING = '#### Non relus';
 
@@ -214,6 +222,10 @@ export interface Snapshot {
   copilotReviews: CopilotReview[];
   /** The review the gate had the Lovable relay write, standing for Copilot's on the head it read: this head's, else the newest. */
   lovableReview: { commit: string; submittedAt: string } | null;
+  /** The comment confirming a local review of this very head; null when there is none. */
+  localReview: { url: string } | null;
+  /** The pull request's description, the gate's header included. */
+  body: string;
   /** The app's last relay failure on this head. */
   appFailure: LovableFailure | null;
   unresolvedThreads: number;

@@ -1,4 +1,5 @@
 import { anchor, annotate, comparePaths, numbered, pack, reviewable, weight, type Annotated, type FileDiff, type Unit } from './diff.ts';
+import { withHeader } from './header.ts';
 import { each, listAll, readFile, readText, type Api } from './github.ts';
 import { COPILOT_NAMES, changedSheet, changedSince, discussionSheet, everyone, isNew, names, NEAR, pastOf, previousVersion, shows, writersOf, type Past, type Since } from './history.ts';
 import { ASKED_MARK, leftLine, LIST_CUT, LOVABLE_MARK, shares, UNREAD_HEADING, unreadItem, type LovableFailure } from './model.ts';
@@ -286,7 +287,8 @@ async function gather(gh: Api, number: number, head: string, inScope: (path: str
     text: {
       repository: `${gh.owner}/${gh.repo}`,
       title: pr.data.title ?? '',
-      description: pr.data.body ?? '',
+      // The author's words alone: what the gate wrote above them is no claim to check.
+      description: withHeader(pr.data.body ?? '', ''),
       guidance: guidance.join('\n\n'),
       unshown: files.filter((f) => !reviewable(f)).map((f) => `${f.path} (${f.status})`),
     },

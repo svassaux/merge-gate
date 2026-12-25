@@ -151,6 +151,9 @@ var NOTE_MARK = "<!-- merge-gate:unreviewed";
 var LOVABLE_MARK = "<!-- merge-gate:lovable-review";
 var ASKED_MARK = "<!-- merge-gate:lovable-asked";
 var APP_FAILED_MARK = "<!-- lovable-reviewer:failed";
+var LOCAL_MARK = "<!-- merge-gate:local-review";
+var HEADER_OPEN = "<!-- merge-gate:header -->";
+var HEADER_CLOSE = "<!-- /merge-gate:header -->";
 var UNREAD_HEADING = "#### Non relus";
 var LEFT_OPEN = "<!-- merge-gate:left ";
 var LEFT_MAX = 4e3;
@@ -194,6 +197,13 @@ var AWAIT_PREFIX = "MERGE_GATE_AWAIT_";
 var COPILOT_TIMEOUT_MIN = 20;
 var RULESET_GRACE_MIN = 5;
 var REGISTER_WAIT_S = 20;
+
+// src/header.ts
+var HEADER = new RegExp(`^${HEADER_OPEN}\\r?\\n> \\[!(?:WARNING|NOTE)\\].*(?:\\r?\\n>.*)*(?:\\r?\\n${HEADER_CLOSE})?(?:\\r?\\n){0,2}`, "gm");
+function withHeader(body, header2) {
+  const rest = body.replace(HEADER, "");
+  return [header2, rest].filter(Boolean).join("\n\n");
+}
 
 // src/diff.ts
 var LOCK_FILES = /* @__PURE__ */ new Set([
@@ -1081,7 +1091,8 @@ ${text.slice(0, GUIDANCE_MAX)}`);
     text: {
       repository: `${gh.owner}/${gh.repo}`,
       title: pr.data.title ?? "",
-      description: pr.data.body ?? "",
+      // The author's words alone: what the gate wrote above them is no claim to check.
+      description: withHeader(pr.data.body ?? "", ""),
       guidance: guidance.join("\n\n"),
       unshown: files.filter((f) => !reviewable(f)).map((f) => `${f.path} (${f.status})`)
     },
@@ -1884,7 +1895,7 @@ var SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   viewer{login}
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      id number state isDraft headRefOid
+      id number state isDraft headRefOid body
       labels(first:50){nodes{name}}
       reviewRequests(first:30){nodes{requestedReviewer{__typename ... on Bot{login}}}}
       reviews(last:50,author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){nodes{submittedAt commit{oid} comments{totalCount}}}
@@ -1894,7 +1905,7 @@ var SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
       timelineItems(last:100,itemTypes:[REVIEW_REQUESTED_EVENT,LABELED_EVENT]){nodes{__typename
         ... on ReviewRequestedEvent{createdAt requestedReviewer{__typename ... on Bot{login}}}
         ... on LabeledEvent{createdAt label{name}}}}
-      comments(last:100){nodes{id body author{__typename login}}}
+      comments(last:100){nodes{id url body editor{login} author{__typename login}}}
       commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{__typename
         ... on CheckRun{name status conclusion startedAt completedAt checkSuite{conclusion workflowRun{databaseId workflow{databaseId name}}}}
         ... on StatusContext{context state description createdAt}}}}}}}
@@ -1953,6 +1964,7 @@ function toCheck(c, superseded) {
 }
 var NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?(?: later=(1))?/;
 var APP_FAILED_FIELDS = /^<!-- lovable-reviewer:failed head=([0-9a-f]{40}) failure=(credits|token|unavailable) -->/;
+var LOCAL_FIELDS = new RegExp(`^${LOCAL_MARK} head=([0-9a-f]{40}) -->[ \\t]*(?:\\r?\\n|$)`);
 function toNote(comment) {
   if (!comment.body.startsWith(NOTE_MARK)) return null;
   const m = NOTE_FIELDS.exec(comment.body);
@@ -1968,6 +1980,7 @@ function parseSnapshot(pr, viewer = "", app = "") {
   const gate = contexts.find((c) => c.__typename === "StatusContext" && c.context === CONTEXT);
   const comments = present(pr.comments.nodes);
   const notes = comments.filter((c) => !!viewer && c.author?.login === viewer).map(toNote).filter((n) => n !== null);
+  const local = comments.filter((c) => !!viewer && c.author?.login === viewer && (c.editor?.login ?? viewer) === viewer && LOCAL_FIELDS.exec(c.body)?.[1] === pr.headRefOid).at(-1);
   let appFailure = null;
   if (app) {
     for (const c of comments) {
@@ -1994,6 +2007,8 @@ function parseSnapshot(pr, viewer = "", app = "") {
     ),
     copilotReviews: present(pr.reviews.nodes).filter((r) => r.submittedAt && r.commit).map((r) => ({ commit: r.commit.oid, submittedAt: r.submittedAt, comments: r.comments.totalCount })).sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)),
     lovableReview: lovable ? { commit: lovable.commit.oid, submittedAt: lovable.submittedAt } : null,
+    localReview: local ? { url: local.url ?? "" } : null,
+    body: pr.body ?? "",
     appFailure,
     unresolvedThreads: present(pr.reviewThreads.nodes).filter((t) => !t.isResolved).length,
     checks: contexts.map((c) => toCheck(c, superseded)),
@@ -2161,10 +2176,11 @@ function decide(s, ci, review, quota, lovable = false, relayFree = true) {
     }
   }
   if (lovable && r.kind === "unreviewed" && r.lovable === null) r = { kind: "lovable", reason: r.reason };
+  if (r.kind === "unreviewed" && s.localReview) r = { kind: "done", by: "local", missed: r.reason, lovable: r.lovable };
   if (r.kind === "unreviewed" && r.later) {
     r = { kind: "done", by: s.copilotReviews.length > 0 ? "copilot" : "lovable", missed: r.reason, lovable: r.lovable };
   }
-  const missed = r.kind === "unreviewed" ? { reason: r.reason, lovable: r.lovable, later: false } : r.kind === "done" && r.missed ? { reason: r.missed, lovable: r.lovable ?? null, later: true } : null;
+  const missed = r.kind === "unreviewed" ? { reason: r.reason, lovable: r.lovable, later: false } : r.kind === "done" && r.missed ? { reason: r.missed, lovable: r.lovable ?? null, later: reviewedBefore(s) } : null;
   const note = missed && (s.note?.head !== s.head || s.note.reason !== missed.reason || s.note.lovable !== missed.lovable || s.note.later !== missed.later) ? missed : null;
   if (ci.state === "green" && s.unresolvedThreads === 0 && (r.kind === "done" || r.kind === "unreviewed")) {
     return {
@@ -2176,11 +2192,12 @@ function decide(s, ci, review, quota, lovable = false, relayFree = true) {
       awaiting: false,
       review: r,
       // A head nobody reviewed is ready all the same — the gate never waits on Copilot for ever — but its
-      // status says no: where branch protection requires it, only an administrator's override merges it.
+      // status says no until a local review of it is confirmed: before that, where branch protection requires
+      // the status, only an administrator's override merges it.
       status: r.kind === "unreviewed" ? {
         state: "failure",
         description: clip2(`NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` \xB7 ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ""}`)
-      } : r.missed ? {
+      } : r.missed && r.by === "local" ? { state: "success", description: clip2(`Pr\xEAte \u2014 CI verte, aucun fil ouvert \xB7 relue en local par Claude (${REASONS[r.missed]})`) } : r.missed ? {
         state: "success",
         // Both reasons would pass the 140 characters: the note names them.
         description: clip2(
@@ -2270,10 +2287,45 @@ function noteBody(head, reason, quota, lovable = null, later = false) {
     `**Pas de revue Copilot sur \`${head.slice(0, 7)}\`** : ${REASONS[reason]}${reset}.`,
     ...lovable ? ["", `**Ni de relecture Lovable** : ${LOVABLE_REASONS[lovable]}.`] : [],
     "",
-    "D\xE8s que la CI est verte et qu\u2019aucun fil n\u2019est ouvert, la porte passe la PR en pr\xEAte, mais avec son statut merge-gate en \xE9chec : l\xE0 o\xF9 la protection de branche exige ce statut, la fusion est refus\xE9e sans d\xE9rogation d\u2019un administrateur.",
+    "D\xE8s que la CI est verte et qu\u2019aucun fil n\u2019est ouvert, la porte passe la PR en pr\xEAte, mais avec son statut merge-gate en \xE9chec : l\xE0 o\xF9 la protection de branche exige ce statut, la fusion est refus\xE9e sans d\xE9rogation d\u2019un administrateur. Une relecture locale de ce commit, confirm\xE9e par Claude dans un commentaire, fait passer ce statut en succ\xE8s.",
     "",
     "Ce commit reste \xE0 relire. Un nouveau commit relance la tentative de revue, sauf quand une demande Copilot reste en file sans r\xE9ponse : seul le relais Lovable, l\xE0 o\xF9 il est install\xE9, retente alors." + (reason === "timeout" ? " Si la revue Copilot arrive malgr\xE9 tout, relancer le workflow merge-gate sur cette PR : rien de ce que fait Copilot ne r\xE9veille la porte." : "")
   ].join("\n");
+}
+function headerFor(s, plan) {
+  if (plan.kind === "closed" || plan.kind === "work-draft") return null;
+  const r = plan.review;
+  if (r.kind !== "unreviewed" && r.kind !== "done") return "";
+  const reason = r.kind === "unreviewed" ? r.reason : r.missed;
+  if (!reason) return "";
+  const local = r.kind === "done" && r.by === "local";
+  const head = `\`${s.head.slice(0, 7)}\``;
+  const before = [...s.copilotReviews, ...s.lovableReview ? [s.lovableReview] : []].sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)).at(-1);
+  const what = before ? `ce qui a chang\xE9 entre la version \`${before.commit.slice(0, 7)}\`, la derni\xE8re relue, et la version ${head}` : `toute la PR (version ${head}), dont aucune version n\u2019a \xE9t\xE9 relue par un robot`;
+  const link = s.localReview?.url ? `[relecture locale confirm\xE9e par Claude](${s.localReview.url})` : "relecture locale confirm\xE9e par Claude";
+  return [
+    HEADER_OPEN,
+    local ? "> [!NOTE]" : "> [!WARNING]",
+    `> **Non relu par Copilot${r.lovable ? " ni par Lovable" : ""}** : ${what}.`,
+    `> Pourquoi : ${REASONS[reason]}${r.lovable ? ` \xB7 ${LOVABLE_REASONS[r.lovable]}` : ""}.`,
+    local ? `> \xC0 la place : ${link} sur cette version.` : before ? "> Une version pr\xE9c\xE9dente ayant \xE9t\xE9 relue, la fusion reste permise une fois la CI verte et les fils ferm\xE9s." : "> \xC0 ne pas fusionner tant que Claude n\u2019a pas confirm\xE9 une relecture locale de cette version.",
+    HEADER_CLOSE
+  ].join("\n");
+}
+async function syncHeader(gh, s, header2) {
+  if (header2 === null) return;
+  const plain2 = (body) => body.replaceAll("\r\n", "\n").trimEnd();
+  const same = (body) => plain2(withHeader(body, header2)) === plain2(body);
+  if (same(s.body)) return;
+  try {
+    const { status, data } = await gh.rest("GET", gh.repoPath(`/pulls/${s.number}`));
+    if (status !== 200 || !data) throw new Error(`lecture : ${status}`);
+    if (data.head.sha !== s.head || same(data.body ?? "")) return;
+    const res = await gh.rest("PATCH", gh.repoPath(`/pulls/${s.number}`), { body: withHeader(data.body ?? "", header2) });
+    if (res.status >= 400) throw new Error(`\xE9criture : ${res.status}`);
+  } catch (err) {
+    console.log(`::warning title=merge-gate #${s.number}::En-t\xEAte de la PR non mis \xE0 jour : ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 async function setStatus(gh, sha, status, runUrl) {
   await gh.rest("POST", gh.repoPath(`/statuses/${sha}`), { ...status, context: CONTEXT, target_url: runUrl });
@@ -2303,6 +2355,7 @@ async function apply(gh, s, plan, quota, runUrl, restamp = false) {
       await setStatus(gh, s.head, plan.status, runUrl);
     }
     await syncAwait(gh, s, plan.awaiting);
+    await syncHeader(gh, s, headerFor(s, plan));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (plan.review.kind !== "relaying") {

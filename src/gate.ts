@@ -1,7 +1,10 @@
 import { HttpError, sleep, type Api, type Response } from './github.ts';
+import { withHeader } from './header.ts';
 import {
   AWAIT_PREFIX,
   CONTEXT,
+  HEADER_CLOSE,
+  HEADER_OPEN,
   LABEL,
   NOTE_MARK,
   REGISTER_WAIT_S,
@@ -98,11 +101,63 @@ export function noteBody(head: string, reason: Unreviewed, quota: Quota | null, 
     `**Pas de revue Copilot sur \`${head.slice(0, 7)}\`** : ${REASONS[reason]}${reset}.`,
     ...(lovable ? ['', `**Ni de relecture Lovable** : ${LOVABLE_REASONS[lovable]}.`] : []),
     '',
-    'Dès que la CI est verte et qu’aucun fil n’est ouvert, la porte passe la PR en prête, mais avec son statut merge-gate en échec : là où la protection de branche exige ce statut, la fusion est refusée sans dérogation d’un administrateur.',
+    'Dès que la CI est verte et qu’aucun fil n’est ouvert, la porte passe la PR en prête, mais avec son statut merge-gate en échec : là où la protection de branche exige ce statut, la fusion est refusée sans dérogation d’un administrateur. Une relecture locale de ce commit, confirmée par Claude dans un commentaire, fait passer ce statut en succès.',
     '',
     'Ce commit reste à relire. Un nouveau commit relance la tentative de revue, sauf quand une demande Copilot reste en file sans réponse : seul le relais Lovable, là où il est installé, retente alors.' +
       (reason === 'timeout' ? ' Si la revue Copilot arrive malgré tout, relancer le workflow merge-gate sur cette PR : rien de ce que fait Copilot ne réveille la porte.' : ''),
   ].join('\n');
+}
+
+/**
+ * What no bot reviewed on this head, for the top of the description; empty when a bot reviewed it or still may,
+ * null when the gate has nothing to say (a closed pull request, a work draft).
+ */
+export function headerFor(s: Snapshot, plan: Plan): string | null {
+  if (plan.kind === 'closed' || plan.kind === 'work-draft') return null;
+  const r = plan.review;
+  if (r.kind !== 'unreviewed' && r.kind !== 'done') return '';
+  const reason = r.kind === 'unreviewed' ? r.reason : r.missed;
+  if (!reason) return '';
+  const local = r.kind === 'done' && r.by === 'local';
+  const head = `\`${s.head.slice(0, 7)}\``;
+  const before = [...s.copilotReviews, ...(s.lovableReview ? [s.lovableReview] : [])].sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)).at(-1);
+  const what = before
+    ? `ce qui a changé entre la version \`${before.commit.slice(0, 7)}\`, la dernière relue, et la version ${head}`
+    : `toute la PR (version ${head}), dont aucune version n’a été relue par un robot`;
+  const link = s.localReview?.url ? `[relecture locale confirmée par Claude](${s.localReview.url})` : 'relecture locale confirmée par Claude';
+  return [
+    HEADER_OPEN,
+    local ? '> [!NOTE]' : '> [!WARNING]',
+    `> **Non relu par Copilot${r.lovable ? ' ni par Lovable' : ''}** : ${what}.`,
+    `> Pourquoi : ${REASONS[reason]}${r.lovable ? ` · ${LOVABLE_REASONS[r.lovable]}` : ''}.`,
+    local
+      ? `> À la place : ${link} sur cette version.`
+      : before
+        ? '> Une version précédente ayant été relue, la fusion reste permise une fois la CI verte et les fils fermés.'
+        : '> À ne pas fusionner tant que Claude n’a pas confirmé une relecture locale de cette version.',
+    HEADER_CLOSE,
+  ].join('\n');
+}
+
+/**
+ * Keep the header at the top of the description. Read again just before the write, so that an edit made since the
+ * snapshot is kept and a head pushed since gets no word on the one before. The header only informs: a write GitHub refuses never costs the pull request its verdict.
+ */
+async function syncHeader(gh: Api, s: Snapshot, header: string | null): Promise<void> {
+  if (header === null) return;
+  // GitHub gives back CRLF for a description edited on the site.
+  const plain = (body: string) => body.replaceAll('\r\n', '\n').trimEnd();
+  const same = (body: string) => plain(withHeader(body, header)) === plain(body);
+  if (same(s.body)) return;
+  try {
+    const { status, data } = await gh.rest<{ body: string | null; head: { sha: string } } | null>('GET', gh.repoPath(`/pulls/${s.number}`));
+    if (status !== 200 || !data) throw new Error(`lecture : ${status}`);
+    if (data.head.sha !== s.head || same(data.body ?? '')) return;
+    const res = await gh.rest('PATCH', gh.repoPath(`/pulls/${s.number}`), { body: withHeader(data.body ?? '', header) });
+    if (res.status >= 400) throw new Error(`écriture : ${res.status}`);
+  } catch (err) {
+    console.log(`::warning title=merge-gate #${s.number}::En-tête de la PR non mis à jour : ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 async function setStatus(gh: Api, sha: string, status: Status, runUrl: string): Promise<void> {
@@ -138,6 +193,7 @@ async function apply(gh: Api, s: Snapshot, plan: Plan, quota: Quota | null, runU
       await setStatus(gh, s.head, plan.status, runUrl);
     }
     await syncAwait(gh, s, plan.awaiting);
+    await syncHeader(gh, s, headerFor(s, plan));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // A run that only watches another run's review leaves the status alone even here: it is that review's

@@ -4,6 +4,7 @@ import {
   CONTEXT,
   COPILOT_LOGIN,
   LABEL,
+  LOCAL_MARK,
   LOVABLE_MARK,
   NOTE_MARK,
   type Check,
@@ -19,7 +20,7 @@ export const SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   viewer{login}
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      id number state isDraft headRefOid
+      id number state isDraft headRefOid body
       labels(first:50){nodes{name}}
       reviewRequests(first:30){nodes{requestedReviewer{__typename ... on Bot{login}}}}
       reviews(last:50,author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){nodes{submittedAt commit{oid} comments{totalCount}}}
@@ -29,7 +30,7 @@ export const SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
       timelineItems(last:100,itemTypes:[REVIEW_REQUESTED_EVENT,LABELED_EVENT]){nodes{__typename
         ... on ReviewRequestedEvent{createdAt requestedReviewer{__typename ... on Bot{login}}}
         ... on LabeledEvent{createdAt label{name}}}}
-      comments(last:100){nodes{id body author{__typename login}}}
+      comments(last:100){nodes{id url body editor{login} author{__typename login}}}
       commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{__typename
         ... on CheckRun{name status conclusion startedAt completedAt checkSuite{conclusion workflowRun{databaseId workflow{databaseId name}}}}
         ... on StatusContext{context state description createdAt}}}}}}}
@@ -86,6 +87,8 @@ export interface RawPullRequest {
   state: string;
   isDraft: boolean;
   headRefOid: string;
+  /** Absent from the fixtures recorded before the gate read it, as a comment's `url`. */
+  body?: string;
   labels: Page<{ name: string }>;
   reviewRequests: Page<{ requestedReviewer: Reviewer }>;
   reviews: Page<{ submittedAt: string | null; commit: { oid: string } | null; comments: { totalCount: number } }>;
@@ -106,7 +109,7 @@ export interface RawPullRequest {
     requestedReviewer?: Reviewer;
     label?: { name: string } | null;
   }>;
-  comments: Page<{ id: string; body: string; author?: { __typename?: string; login: string } | null }>;
+  comments: Page<{ id: string; url?: string; body: string; editor?: { login: string } | null; author?: { __typename?: string; login: string } | null }>;
   commits: Page<{ commit: { oid: string; statusCheckRollup: { contexts: Page<Context> } | null } }>;
 }
 
@@ -180,6 +183,9 @@ function toCheck(c: Context, superseded: ReadonlySet<number>): Check {
 const NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?(?: later=(1))?/;
 const APP_FAILED_FIELDS = /^<!-- lovable-reviewer:failed head=([0-9a-f]{40}) failure=(credits|token|unavailable) -->/;
 
+/** The whole first line: one that only starts like the mark confirms nothing. */
+const LOCAL_FIELDS = new RegExp(`^${LOCAL_MARK} head=([0-9a-f]{40}) -->[ \\t]*(?:\\r?\\n|$)`);
+
 function toNote(comment: { id: string; body: string }): Note | null {
   if (!comment.body.startsWith(NOTE_MARK)) return null;
   const m = NOTE_FIELDS.exec(comment.body);
@@ -193,7 +199,8 @@ const isCopilot = (r: Reviewer | undefined) => r?.__typename === 'Bot' && r.logi
  * The relay's review starts with LOVABLE_MARK, has commit and submittedAt, and is posted by `viewer`,
  * the gate token's owner, or by the Bot with non-empty `app` login (GraphQL omits [bot]).
  * App failures come only from that Bot's strict marker on the current head, last matching comment wins.
- * A note counts only when `viewer` wrote it: anyone may comment on a public pull request.
+ * A note, and the confirmation of a local review, count only when `viewer` wrote them: anyone may comment on
+ * a public pull request.
  */
 export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapshot {
   const timeline = present(pr.timelineItems.nodes);
@@ -204,6 +211,8 @@ export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapsh
   const gate = contexts.find((c) => c.__typename === 'StatusContext' && c.context === CONTEXT);
   const comments = present(pr.comments.nodes);
   const notes = comments.filter((c) => !!viewer && c.author?.login === viewer).map(toNote).filter((n): n is Note => n !== null);
+  // Anyone with write access may edit another's comment: an edit by someone else voids the confirmation.
+  const local = comments.filter((c) => !!viewer && c.author?.login === viewer && (c.editor?.login ?? viewer) === viewer && LOCAL_FIELDS.exec(c.body)?.[1] === pr.headRefOid).at(-1);
   let appFailure: LovableFailure | null = null;
   if (app) {
     for (const c of comments) {
@@ -238,6 +247,8 @@ export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapsh
       .map((r) => ({ commit: r.commit!.oid, submittedAt: r.submittedAt!, comments: r.comments.totalCount }))
       .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)),
     lovableReview: lovable ? { commit: lovable.commit!.oid, submittedAt: lovable.submittedAt! } : null,
+    localReview: local ? { url: local.url ?? '' } : null,
+    body: pr.body ?? '',
     appFailure,
     unresolvedThreads: present(pr.reviewThreads.nodes).filter((t) => !t.isResolved).length,
     checks: contexts.map((c) => toCheck(c, superseded)),

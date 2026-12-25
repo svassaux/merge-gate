@@ -316,6 +316,17 @@ describe('decision', () => {
     assert.deepEqual(plan.status, { state: 'failure', description: 'NON relue par Copilot : crédits Copilot épuisés' });
   });
 
+  it('never lets a confirmed local review spare the head a review Copilot or the relay can still write', () => {
+    const s = held({ localReview: { url: '' } });
+    assert.equal(run(s, QUOTA_OK).request, true);
+    const relay = decide(s, ciVerdict(s.checks, cfg), { kind: 'unreviewed', reason: 'quota', lovable: null }, null, true);
+    assert.deepEqual([relay.kind, relay.review.kind], ['hold', 'lovable']);
+    const flying = decide(s, ciVerdict(s.checks, cfg), { kind: 'relaying', reason: 'quota' }, null, true);
+    assert.deepEqual([flying.kind, flying.review.kind], ['hold', 'relaying']);
+    const both = decide(s, ciVerdict(s.checks, cfg), { kind: 'unreviewed', reason: 'quota', lovable: 'credits' }, null, true);
+    assert.deepEqual([both.kind, both.status?.state, both.note?.later], ['open', 'success', false]);
+  });
+
   it('records the exhausted credits at once, while it still waits for the CI', () => {
     const plan = run(held({ checks: [check('verify', 'pending')] }), QUOTA_OUT);
     assert.deepEqual([plan.kind, plan.note?.reason, plan.request, plan.awaiting], ['hold', 'quota', false, false]);
