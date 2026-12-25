@@ -34,6 +34,8 @@ export function snap(over: Partial<Snapshot> = {}): Snapshot {
     copilotRequestedAt: null,
     copilotReviews: [],
     lovableReview: null,
+    localReview: null,
+    body: '',
     appFailure: null,
     unresolvedThreads: 0,
     checks: GREEN,

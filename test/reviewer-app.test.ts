@@ -120,6 +120,10 @@ class FakeGitHub implements Api {
       if (!had) return { status: 404, data: null as T };
     } else if (short === `DELETE /issues/${this.pr.number}/labels/${LABEL}`) {
       this.pr.labels.nodes = this.pr.labels.nodes.filter((label) => label?.name !== LABEL);
+    } else if (short === `GET /pulls/${this.pr.number}`) {
+      return { status: 200, data: { body: this.pr.body ?? '', head: { sha: this.pr.headRefOid } } as T };
+    } else if (short === `PATCH /pulls/${this.pr.number}`) {
+      this.pr.body = (body as { body: string }).body;
     } else if (short === `POST /statuses/${HEAD}`) {
       this.statuses.push((body as { state: string }).state);
       this.statusDescriptions.push((body as { description: string }).description);

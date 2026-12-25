@@ -99,6 +99,16 @@ describe('the gate’s own marks', () => {
     assert.equal(parseSnapshot(forged, 'svassaux').note, null);
   });
 
+  it('reads the confirmation of a local review only from a first line that is the mark alone, on this head', () => {
+    const read = (body: string) => {
+      const pr = structuredClone(base);
+      pr.comments.nodes.push({ id: 'IC_local', url: 'u', author: { __typename: 'User', login: 'svassaux' }, body: body.replace('HEAD', pr.headRefOid) });
+      return parseSnapshot(pr, 'svassaux').localReview;
+    };
+    assert.deepEqual(read('<!-- merge-gate:local-review head=HEAD -->\r\nread'), { url: 'u' });
+    for (const body of ['<!-- merge-gate:local-review head=HEAD --> not yet', '> <!-- merge-gate:local-review head=HEAD -->', '<!-- merge-gate:local-review head=HEAD']) assert.equal(read(body), null, body);
+  });
+
   it('reads the Lovable review it posted, and only one it posted — never Copilot’s, nor a stranger’s', () => {
     // The pull request's real COMMENTED reviews, read live on 2026-11-19: Copilot's overview and a reply.
     const copilot = JSON.parse(readFileSync(new URL('./fixtures/garmlink-77-gate-reviews.json', import.meta.url), 'utf8')) as RawPullRequest['gateReviews'];

@@ -77,7 +77,7 @@ class FakeRepo implements Api {
     const ok = (data: unknown) => ({ status: 200, data: data as T });
     if (method === 'GET' && short === '/pulls/9' && this.gone) return { status: 404, data: null as T };
     if (method === 'GET' && short === '/pulls/9') {
-      return ok({ title: 'A change', body: 'What it does.', head: { sha: this.head }, base: { repo: { private: this.isPrivate } }, changed_files: this.files.length });
+      return ok({ title: 'A change', body: '<!-- merge-gate:header -->\n> [!WARNING]\n> Non relu par Copilot\n<!-- /merge-gate:header -->\n\nWhat it does.', head: { sha: this.head }, base: { repo: { private: this.isPrivate } }, changed_files: this.files.length });
     }
     if (method === 'GET' && short.startsWith('/pulls/9/files')) {
       if (this.filesStatus !== 200) return { status: this.filesStatus, data: { message: 'Sorry, the diff exceeded the maximum number of files' } as T };
@@ -223,6 +223,8 @@ describe('the Lovable review', () => {
     assert.match(posted.body, /pnpm-lock\.yaml/);
     // Named to the models, so that none reports a lock file or a build as not updated (seen on merge-gate #5).
     assert.ok(relay.calls.every((c) => /not shown here .*: pnpm-lock\.yaml \(modified\)/.test(c.user)));
+    assert.ok(relay.calls.some((c) => c.user.includes('What it does.')));
+    assert.ok(relay.calls.every((c) => !c.user.includes('Non relu par Copilot')), 'the gate’s own header is no claim of the author’s');
 
     // A verdict counts whether its number comes in quotes or not, and judges nothing when it numbers no candidate.
     const verdicts = async (numbered: (id: number) => unknown) => {

@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { gatePullRequest, noteBody } from '../src/gate.ts';
+import { gatePullRequest, headerFor, noteBody } from '../src/gate.ts';
 import { HttpError, isThrottled, type Api, type Response } from '../src/github.ts';
-import { LOVABLE_MARK, REVIEW_EFFORTS, type Unreviewed } from '../src/model.ts';
+import { withHeader } from '../src/header.ts';
+import { HEADER_CLOSE, HEADER_OPEN, LOCAL_MARK, LOVABLE_MARK, REVIEW_EFFORTS, type Unreviewed } from '../src/model.ts';
 import { VERDICTS_SCHEMA } from '../src/prompts.ts';
 import { RelayError, type JsonAnswer, type JsonRequest, type Relay } from '../src/relay.ts';
 import { SNAPSHOT_QUERY, type RawPullRequest } from '../src/snapshot.ts';
 import { targets } from '../src/targets.ts';
-import { REASONS } from '../src/verdict.ts';
-import { cfg, NOW } from './helpers.ts';
+import { REASONS, type Plan } from '../src/verdict.ts';
+import { cfg, NOW, snap } from './helpers.ts';
 
 type Call = string;
 
@@ -44,6 +45,10 @@ class FakeGitHub implements Api {
   files = [{ filename: 'src/a.ts', status: 'added', patch: '@@ -0,0 +1,3 @@\n+const a = 1;\n+const b = a / 0;\n+export { b };' }];
   /** The Lovable review the gate posted. */
   review: { body: string; comments: unknown[] } | null = null;
+  /** The head GitHub shows once the snapshot was read; the snapshot's own by default. */
+  headNow: string | null = null;
+  /** The status GitHub answers an edit of the description with. */
+  patchAnswer = 200;
   /** The status GitHub answers the review's post with. */
   reviewAnswer = 200;
   /** Reads keep showing the pull request as it was before the review was posted. */
@@ -102,7 +107,7 @@ class FakeGitHub implements Api {
     if (short === 'GET /copilot_internal/user') return { status: this.quota ? 200 : 404, data: this.quota as T };
     if (short.startsWith(this.failOn ?? '\0')) throw new Error(`${short} refused`);
     if (short.startsWith(this.outageOn ?? '\0')) throw new HttpError(this.outageStatus, `${short}: ${this.outageStatus}`);
-    if (short === 'GET /pulls/77') return { status: 200, data: { title: 'A change', body: '', head: { sha: this.pr.headRefOid } } as T };
+    if (short === 'GET /pulls/77') return { status: 200, data: { title: 'A change', body: this.pr.body ?? '', head: { sha: this.headNow ?? this.pr.headRefOid } } as T };
     if (short.startsWith('GET /pulls/77/reviews')) return { status: 200, data: (this.copilotListed ? [{ user: { login: 'copilot-pull-request-reviewer[bot]' }, state: 'COMMENTED', commit_id: this.copilotListedOn ?? this.pr.headRefOid }] : []) as T };
     if (short.startsWith('GET /pulls/77/files')) return { status: 200, data: (short.includes('page=1') ? this.files : []) as T };
     if (short.startsWith('GET /contents/')) return { status: 404, data: null as T };
@@ -120,6 +125,11 @@ class FakeGitHub implements Api {
       for (const _ of this.review.comments) this.pr.reviewThreads.nodes.push({ isResolved: false });
       if (this.moveAfterPost) this.pr.headRefOid = 'e'.repeat(40);
       return { status: 200, data: null as T };
+    }
+    if (short === 'PATCH /pulls/77') {
+      this.calls.push(short);
+      if (this.patchAnswer === 200) this.pr.body = (body as { body: string }).body;
+      return { status: this.patchAnswer, data: null as T };
     }
     const effort = (body as { review_effort?: string } | undefined)?.review_effort;
     if (short.endsWith('/copilot-code-review')) {
@@ -215,6 +225,7 @@ describe('acting on a pull request', () => {
       'addComment',
       'POST /statuses/' + gh.pr.headRefOid + ' failure',
       'DELETE /actions/variables/MERGE_GATE_AWAIT_77',
+      'PATCH /pulls/77',
     ]);
     assert.match(line, /demande ignorée → open/);
   });
@@ -437,6 +448,8 @@ describe('acting on a pull request', () => {
     });
     const gh = new FakeGitHub(pr);
     await gate(gh);
+    gh.calls.length = 0;
+    await gate(gh);
     assert.deepEqual(gh.calls, ['DELETE /actions/variables/MERGE_GATE_AWAIT_77']);
   });
 
@@ -454,6 +467,114 @@ describe('acting on a pull request', () => {
     gh.failOn = 'convertPullRequestToDraft';
     await assert.rejects(gate(gh), /convertPullRequestToDraft refused/);
     assert.equal(gh.calls.at(-1), 'POST /statuses/' + pr.headRefOid + ' failure');
+  });
+});
+
+describe('a head no bot could review', () => {
+  const EXHAUSTED_QUOTA = { quota_snapshots: { premium_interactions: { has_quota: false, remaining: 0 } } };
+  const confirm = (pr: RawPullRequest, head = pr.headRefOid, login = 'svassaux') =>
+    pr.comments.nodes.push({ id: 'IC_local', url: 'https://github.com/svassaux/demo/pull/77#issuecomment-1', author: { __typename: 'User', login }, body: `${LOCAL_MARK} head=${head} -->\nRelecture locale` });
+  const outOfCredits = (pr: RawPullRequest) => {
+    const gh = new FakeGitHub(pr);
+    gh.quota = EXHAUSTED_QUOTA;
+    return gh;
+  };
+
+  it('is named at the top of the description, which is kept, and refused until a local review is confirmed', async () => {
+    const pr = unreviewed();
+    pr.body = '## Summary\r\n- a change';
+    const gh = outOfCredits(pr);
+    await gate(gh);
+    assert.equal(gh.statuses.at(-1), 'NON relue par Copilot : crédits Copilot épuisés');
+    assert.ok(pr.body.startsWith(HEADER_OPEN));
+    assert.match(pr.body, new RegExp(`Non relu par Copilot\\*\\* : toute la PR \\(version \`${pr.headRefOid.slice(0, 7)}\``));
+    assert.ok(pr.body.endsWith('\n\n## Summary\r\n- a change'));
+
+    confirm(pr);
+    await gate(gh);
+    assert.match(gh.statuses.at(-1) ?? '', /^Prête — .*relue en local par Claude/);
+    assert.equal(gh.calls.filter((c) => c.startsWith('POST /statuses/')).at(-1), `POST /statuses/${pr.headRefOid} success`);
+    assert.equal(pr.body.split(HEADER_OPEN).length, 2, 'one header, replaced');
+    assert.match(pr.body, /\[relecture locale confirmée par Claude\]\(https:/);
+    assert.ok(pr.body.endsWith('\n\n## Summary\r\n- a change'));
+  });
+
+  it('counts no confirmation of another version, nor a stranger’s, nor one a stranger edited', async () => {
+    for (const [head, login, editor] of [['c'.repeat(40), 'svassaux', null], [undefined, 'mallory', null], [undefined, 'svassaux', 'mallory']] as const) {
+      const pr = unreviewed();
+      confirm(pr, head ?? pr.headRefOid, login);
+      pr.comments.nodes.at(-1)!.editor = editor && { login: editor };
+      const gh = outOfCredits(pr);
+      await gate(gh);
+      assert.match(gh.statuses.at(-1) ?? '', /^NON relue/, login);
+    }
+  });
+
+  it('is still held by an open thread once confirmed', async () => {
+    const pr = unreviewed();
+    confirm(pr);
+    const gh = outOfCredits(pr);
+    await gate(gh);
+    assert.match(gh.statuses.at(-1) ?? '', /relue en local/);
+    pr.reviewThreads.nodes.push({ isResolved: false });
+    await gate(gh);
+    assert.match(gh.statuses.at(-1) ?? '', /^Gardée en brouillon — 1 fil ouvert/);
+  });
+
+  it('says whether it may be merged all the same: only when an earlier version was reviewed', () => {
+    const s = snap({ head: 'a'.repeat(40) });
+    const plan = { kind: 'open', review: { kind: 'unreviewed', reason: 'quota', lovable: null } } as Plan;
+    assert.match(headerFor(s, plan) ?? '', /À ne pas fusionner/);
+    const before = { ...s, copilotReviews: [{ commit: 'b'.repeat(40), submittedAt: '2026-10-01T10:00:00Z', comments: 0 }] };
+    const later = { kind: 'open', review: { kind: 'done', by: 'copilot', missed: 'quota', lovable: null } } as Plan;
+    assert.match(headerFor(before, later) ?? '', /entre la version `bbbbbbb`.*`aaaaaaa`[\s\S]*la fusion reste permise/);
+  });
+
+  it('has no header while a bot may still review it, and the gate leaves a work draft’s alone', () => {
+    const s = snap();
+    assert.equal(headerFor(s, { kind: 'hold', review: { kind: 'waiting' } } as Plan), '');
+    assert.equal(headerFor(s, { kind: 'hold', review: { kind: 'lovable', reason: 'quota' } } as Plan), '');
+    const unread = { kind: 'unreviewed', reason: 'quota', lovable: null };
+    for (const kind of ['work-draft', 'closed']) assert.equal(headerFor(s, { kind, review: unread } as Plan), null, kind);
+  });
+
+  it('loses its header once Copilot reviewed the head', async () => {
+    const pr = recorded();
+    pr.body = withHeader('text', `${HEADER_OPEN}\n> [!WARNING]\n> old\n${HEADER_CLOSE}`);
+    await gate(new FakeGitHub(pr));
+    assert.equal(pr.body, 'text');
+  });
+
+  it('keeps its verdict when GitHub refuses the description', async () => {
+    const gh = outOfCredits(unreviewed());
+    gh.patchAnswer = 422;
+    await gate(gh);
+    assert.equal(gh.calls.at(-1), 'PATCH /pulls/77');
+    assert.match(gh.statuses.at(-1) ?? '', /^NON relue/);
+  });
+});
+
+describe('the header of the description', () => {
+  const header = `${HEADER_OPEN}\n> [!NOTE]\n> x\n${HEADER_CLOSE}`;
+
+  it('gives back the author’s text untouched, and replaces itself without growing', () => {
+    for (const text of ['', 'text', '\n\ntext', '\r\ntext\r\n', `The gate writes:\n${HEADER_OPEN}\n...\n${HEADER_CLOSE}\nend`]) {
+      const once = withHeader(text, header);
+      assert.equal(withHeader(once, header), once);
+      assert.equal(withHeader(once, ''), text);
+      assert.equal(withHeader(once.replaceAll('\n', '\r\n').replaceAll('\r\r', '\r'), '').replaceAll('\r', ''), text.replaceAll('\r', ''));
+    }
+    assert.equal(withHeader(`above\n${header}\n\nbelow`, header), `${header}\n\nabove\nbelow`, 'one left below the author’s words is replaced too');
+    assert.equal(withHeader(header.replace(HEADER_CLOSE, 'the author'), ''), 'the author', 'one whose closing mark was deleted goes too');
+  });
+
+  it('says nothing of a version once another was pushed', async () => {
+    const pr = unreviewed();
+    const gh = new FakeGitHub(pr);
+    gh.quota = { quota_snapshots: { premium_interactions: { has_quota: false, remaining: 0 } } };
+    gh.headNow = 'd'.repeat(40);
+    await gate(gh);
+    assert.ok(!gh.calls.includes('PATCH /pulls/77'));
   });
 });
 
@@ -767,7 +888,7 @@ describe('the Lovable relay in Copilot’s place', () => {
     assert.match(gh.note, /reason=overage lovable=unavailable -->/);
     assert.match(gh.statuses.at(-1) ?? '', /^NON relue par Copilot : .* · ni par Lovable/);
     assert.equal(gh.calls.filter((c) => c.startsWith('POST /statuses/')).at(-1), 'POST /statuses/' + gh.pr.headRefOid + ' failure');
-    assert.equal(gh.calls.at(-1), 'DELETE /actions/variables/MERGE_GATE_AWAIT_77');
+    assert.equal(gh.calls.filter((c) => c.includes('/actions/variables')).at(-1), 'DELETE /actions/variables/MERGE_GATE_AWAIT_77');
     assert.match(line, /relecture Lovable en échec : POST \/pulls\/77\/reviews: 422/);
   });
 

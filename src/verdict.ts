@@ -24,9 +24,10 @@ export type Review =
   /**
    * This head is reviewed: Copilot's review, or the Lovable relay's in its place. With `missed`, a push after
    * the pull request's first review that neither Copilot nor the relay could review (`lovable`: why the relay
-   * failed on it, null where it is not installed): the earlier versions' review stands.
+   * failed on it, null where it is not installed): the earlier versions' review stands. By `local`, always with
+   * `missed`: neither could review this head, and Claude confirmed a local review of it.
    */
-  | { kind: 'done'; by: 'copilot' | 'lovable'; missed?: Unreviewed; lovable?: LovableFailure | null }
+  | { kind: 'done'; by: 'copilot' | 'lovable' | 'local'; missed?: Unreviewed; lovable?: LovableFailure | null }
   /** A review is due and nobody asked for it. */
   | { kind: 'due' }
   /** Copilot is queued. */
@@ -36,7 +37,7 @@ export type Review =
   /**
    * Copilot cannot review this head, nor can the relay when `lovable` is set. No version before it was
    * reviewed: the gate marks the pull request ready without a review, its status in failure, so that a branch
-   * protection requiring it refuses the merge. `later`: an earlier version was, and where the relay cannot
+   * protection requiring it refuses the merge, until a local review of it is confirmed. `later`: an earlier version was, and where the relay cannot
    * review this one either, decide() keeps that earlier review (`done` with `missed`).
    */
   | { kind: 'unreviewed'; reason: Unreviewed; lovable: LovableFailure | null; later?: boolean }
@@ -169,7 +170,7 @@ function reviewedBefore(s: Snapshot): boolean {
 /**
  * The head goes without Copilot's review: the relay reviews it where it is installed and has not failed on
  * it, whichever version it is (decide()). Where it cannot, the pull request's first review takes a failure
- * status, and a later push keeps the review its earlier versions had: the status stays a success, a note
+ * status until a local review is confirmed (decide()), and a later push keeps the review its earlier versions had: the status stays a success, a note
  * saying which version went unread and why.
  */
 export function withoutReview(s: Snapshot, reason: Unreviewed, lovable: LovableFailure | null): Review {
@@ -252,6 +253,9 @@ export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null,
   // The relay has not tried this head yet: it reviews instead of the pull request opening unreviewed, the
   // first version or a later one.
   if (lovable && r.kind === 'unreviewed' && r.lovable === null) r = { kind: 'lovable', reason: r.reason };
+  // Neither could review this head, and a local review of this very head was confirmed. Only here, once both
+  // had their turn: a confirmation never spares the head a review Copilot or the relay can still write.
+  if (r.kind === 'unreviewed' && s.localReview) r = { kind: 'done', by: 'local', missed: r.reason, lovable: r.lovable };
   // A later version neither could review keeps the review an earlier one had.
   if (r.kind === 'unreviewed' && r.later) {
     r = { kind: 'done', by: s.copilotReviews.length > 0 ? 'copilot' : 'lovable', missed: r.reason, lovable: r.lovable };
@@ -260,7 +264,7 @@ export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null,
     r.kind === 'unreviewed'
       ? { reason: r.reason, lovable: r.lovable, later: false }
       : r.kind === 'done' && r.missed
-        ? { reason: r.missed, lovable: r.lovable ?? null, later: true }
+        ? { reason: r.missed, lovable: r.lovable ?? null, later: reviewedBefore(s) }
         : null;
   const note =
     missed && (s.note?.head !== s.head || s.note.reason !== missed.reason || s.note.lovable !== missed.lovable || s.note.later !== missed.later) ? missed : null;
@@ -275,13 +279,16 @@ export function decide(s: Snapshot, ci: Ci, review: Review, quota: Quota | null,
       awaiting: false,
       review: r,
       // A head nobody reviewed is ready all the same — the gate never waits on Copilot for ever — but its
-      // status says no: where branch protection requires it, only an administrator's override merges it.
+      // status says no until a local review of it is confirmed: before that, where branch protection requires
+      // the status, only an administrator's override merges it.
       status:
         r.kind === 'unreviewed'
           ? {
               state: 'failure',
               description: clip(`NON relue par Copilot : ${REASONS[r.reason]}${r.lovable ? ` · ni par Lovable : ${LOVABLE_REASONS[r.lovable]}` : ''}`),
             }
+          : r.missed && r.by === 'local'
+            ? { state: 'success', description: clip(`Prête — CI verte, aucun fil ouvert · relue en local par Claude (${REASONS[r.missed]})`) }
           : r.missed
             ? {
                 state: 'success',

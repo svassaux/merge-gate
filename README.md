@@ -10,7 +10,8 @@ ready without the review — it never waits on Copilot for ever —, a comment s
 unread and why. Its `merge-gate` status is then in failure when no version of the pull request was
 reviewed, so that where branch protection requires that status ([Branch
 protection](#branch-protection)) a pull request nobody reviewed is not merged without an
-administrator's override; it is in success when an earlier version was.
+administrator's override — until Claude confirms a local review of that version ([A local
+review](#a-local-review)) —; it is in success when an earlier version was.
 
 The same code serves every repository: the `svassaux` repositories call this public repository at
 `@v1`, and so does FoodMeUp/melba since FoodMeUp/melba#150. A private
@@ -99,16 +100,21 @@ repository cannot call a workflow of another owner's private repository, hence p
      names both reasons: in failure when no earlier version was reviewed, in success when one was
      ("relue sur une version précédente, celle-ci ni par Copilot ni par Lovable"), the relay not asked
      again on that head.
+   - **The top of the description says what no bot reviewed** (owner's rule, 2026-12-25): the whole pull
+     request, or what changed since the last version reviewed, and why. The gate keeps that block between
+     two marks, leaves the rest of the description as it is, and takes the block away once a bot reviews the
+     head, or while one still may. A pull request handed back to its author keeps it as it was.
 6. **One status, `merge-gate`**, on the head:
    - `success`: the pull request may be merged: its head is reviewed (by Copilot, or by the relay in
      its place) — or an earlier version was and neither Copilot nor the relay could review this one,
-     which the description says —, the CI is green and no thread is open;
+     which the description says, or Claude confirmed a local review of it —, the CI is green and no
+     thread is open;
    - `pending`: the gate waits on the CI or on Copilot, or the relay is reviewing ("Lovable relit");
-   - `failure`: the author must act, because the CI is red or a thread is open ("Gardée en
-     brouillon"); or no version of the pull request could be reviewed ("NON relue par Copilot", the
-     pull request ready all the same; a later version left unread is a success, above): merging it is then a decision, an administrator's where branch protection
-     requires the status; or the gate's own run failed ("La porte n’a pas pu agir"): a dispatch
-     runs it again.
+   - `failure`: the author must act, because the CI is red or a thread is open ("Gardée en brouillon");
+     or no version of the pull request could be reviewed ("NON relue par Copilot", the pull request ready
+     all the same; a later version left unread is a success, above): merging it then takes a confirmed
+     local review, or a decision, an administrator's where branch protection requires the status; or the
+     gate's own run failed ("La porte n’a pas pu agir"): a dispatch runs it again.
 7. **Taking the label off** hands the pull request back to its author.
 
 ## Branch protection
@@ -117,7 +123,8 @@ The draft keeps the Merge button disabled only while the gate holds the pull req
 repository's plan allows branch protection, require the `merge-gate` status on the default branch,
 beside the CI's own checks, with no approval and administrators not enforced: the gate's success is
 then the merge permission, a reviewed pull request merges without anyone ticking "bypass", and a
-pull request no version of which was reviewed cannot be merged without an administrator's override
+pull request no version of which was reviewed cannot be merged without a confirmed [local review](#a-local-review) or an
+administrator's override
 (a later version neither Copilot nor the relay could review merges: an earlier one was), which enforcing
 administrators would rule out. FoodMeUp/melba does so since 2026-11-29: `ci-status` and
 `merge-gate` required, conversations resolved, administrators not enforced. The private repositories
@@ -128,6 +135,29 @@ A pull request the gate never runs on carries no `merge-gate` status: one a work
 `GITHUB_TOKEN`, whose events start no workflow, such as melba's weekly snapshot refresh. It needs
 that override, or a dispatch of the gate on it (its `pr` input), which takes it in hand like a pull
 request handed over.
+
+### A local review
+
+When neither Copilot nor the relay could review the head (no credits, a request dropped, no answer),
+Claude may review it locally and confirm it (owner's rule, 2026-12-25). The confirmation is a comment by the
+gate token's owner whose first line is, alone, the mark with the full SHA of the version read:
+
+```
+<!-- merge-gate:local-review head=<40 characters> -->
+```
+
+What was read, by which model, and what came out of it goes below, for the reader. Then
+`gh workflow run merge-gate.yml -f pr=<n>`: a comment wakes nothing. The gate publishes `merge-gate` in
+success ("relue en local par Claude"), and the top of the description links to the comment.
+
+- It holds for that version alone: the next push needs its own.
+- It comes after the bots, never instead of them: while Copilot or the relay can still review the head, the
+  gate has them do it, and the confirmation waits.
+- A run that read the pull request just before the comment may write its failure last: dispatch once more.
+- It lifts nothing else: a red CI or an open thread still holds the pull request.
+- The gate looks for it among the pull request's last 100 comments, and ignores one that someone else edited.
+- It is Claude's word: the gate checks who wrote it and which version it names, not that the review took
+  place.
 
 ## Wake-ups
 
