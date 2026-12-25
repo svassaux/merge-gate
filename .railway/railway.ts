@@ -1,8 +1,9 @@
 // Railway settings of the lovable-reviewer service, as code.
 //
-// lovable-reviewer is the GitHub App that reviews a finalized pull request
-// when Copilot cannot (src/server.ts). It runs outside GitHub Actions, on
-// Railway, so a review still happens while Actions is down.
+// lovable-reviewer is the GitHub App that wakes the merge gate when Codex
+// answered, or when the last review thread is resolved (src/server.ts):
+// GitHub Actions has no event the gate can run on for either. It no longer
+// reviews; its name is the one GitHub knows it by.
 //
 // Railway does NOT read this file when it deploys: it is applied to the
 // service by hand from this repository (railway config plan, then
@@ -10,8 +11,7 @@
 //
 // Scope, on purpose: the named partial below owns this one service, and
 // service variables are unmanaged (project option below): the app id, its
-// private key, the webhook secret and the relay token stay on Railway and
-// never appear here.
+// private key and the webhook secret stay on Railway and never appear here.
 import { defineRailway, github, project, service } from "railway/iac";
 
 export const partial = "lovable-reviewer";

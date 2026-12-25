@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { AWAIT_PREFIX } from '../src/model.ts';
-import { LOVABLE_RUN_MIN } from '../src/verdict.ts';
 
 /** The job lives once, in the shared workflow; the callers keep only what GitHub requires of them. */
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -11,10 +10,10 @@ const selfCaller = read('.github/workflows/merge-gate.yml');
 const shared = read('.github/workflows/gate.yml');
 const action = read('action.yml');
 
-/** The relay's secrets, which a caller hands over beside GATE_TOKEN. */
-const RELAY_SECRETS = ['LOVABLE_RELAY_URL', 'LOVABLE_RELAY_TOKEN'];
+/** What callers installed before Codex still hand over. */
+const FORMER_SECRETS = ['LOVABLE_RELAY_URL', 'LOVABLE_RELAY_TOKEN'];
 /** The action's inputs fed by a secret rather than by a workflow input. */
-const FROM_SECRETS: Record<string, string> = { token: 'GATE_TOKEN', 'lovable-relay-url': 'LOVABLE_RELAY_URL', 'lovable-relay-token': 'LOVABLE_RELAY_TOKEN' };
+const FROM_SECRETS: Record<string, string> = { token: 'GATE_TOKEN' };
 
 /** The `on:` block of a caller, without its comments: what a repository copies and must not let drift. */
 const triggers = (workflow: string) => {
@@ -38,10 +37,9 @@ describe('the callers', () => {
     assert.deepEqual(triggers(selfCaller), t.map((line) => line.replace(/^  pull_request_target:$/, '  pull_request:')));
   });
 
-  it('the template calls the released shared job and hands it the secrets', () => {
+  it('the template calls the released shared job and hands it the gate token', () => {
     assert.match(template, /^ {4}uses: svassaux\/merge-gate\/\.github\/workflows\/gate\.yml@v1$/m);
     assert.match(template, /^ {4}secrets:\n {6}GATE_TOKEN: \$\{\{ secrets\.GATE_TOKEN \}\}$/m);
-    for (const name of RELAY_SECRETS) assert.match(template, new RegExp(`^ {6}${name}: \\$\\{\\{ secrets\\.${name} \\}\\}$`, 'm'));
     assert.match(template, /^ {2}pull_request_target:$/m, 'the gate runs on the default branch, not as a check of the PR');
     assert.doesNotMatch(template, /^ {4}(if|concurrency|runs-on|steps):/m, 'nothing generic is copied into a repository');
   });
@@ -51,9 +49,11 @@ describe('the callers', () => {
     assert.match(selfCaller, /^ {6}local: true$/m);
   });
 
-  it('hand over the gate token and the relay’s secrets only, never every secret of the repository', () => {
-    for (const name of ['GATE_TOKEN', ...RELAY_SECRETS]) assert.match(selfCaller, new RegExp(`^ {6}${name}: \\$\\{\\{ secrets\\.${name} \\}\\}$`, 'm'));
-    for (const caller of [template, selfCaller]) assert.doesNotMatch(caller, /^\s*secrets:\s*inherit\s*$/m);
+  it('hand over the gate token only, never every secret of the repository', () => {
+    for (const caller of [template, selfCaller]) {
+      assert.deepEqual([...caller.matchAll(/^ {6}\w+: \$\{\{ secrets\.(\w+) \}\}$/gm)].map((m) => m[1]), ['GATE_TOKEN']);
+      assert.doesNotMatch(caller, /^\s*secrets:\s*inherit\s*$/m);
+    }
   });
 });
 
@@ -63,15 +63,12 @@ describe('the shared job', () => {
     assert.ok(shared.includes("github.event_name == 'pull_request'"));
   });
 
-  it('declares the secrets its callers hand over: the gate token required, the relay’s optional', () => {
+  it('declares every secret a caller hands over, or GitHub refuses the call: the gate token required, the former relay’s ignored', () => {
     assert.match(shared, /^ {4}secrets:\n {6}GATE_TOKEN:\n(?: {8}.*\n)*? {8}required: true$/m);
-    for (const name of RELAY_SECRETS) assert.match(shared, new RegExp(`^ {6}${name}:\\n(?: {8}.*\\n)*? {8}required: false$`, 'm'));
-  });
-
-  it('dies when the gate stops taking its "Lovable relit" status for a review in flight', () => {
-    // Shorter, and a review still running would be taken for dead and started again; longer, and a dead
-    // one would hold the pull request for nothing.
-    assert.equal(Number(/^ {4}timeout-minutes: (\d+)$/m.exec(shared)?.[1]), LOVABLE_RUN_MIN);
+    for (const name of FORMER_SECRETS) {
+      assert.match(shared, new RegExp(`^ {6}${name}:\\n(?: {8}.*\\n)*? {8}required: false$`, 'm'));
+      assert.ok(!shared.includes(`secrets.${name}`), `${name} reaches nothing`);
+    }
   });
 
   it('runs the sweep only while a pull request awaits', () => {

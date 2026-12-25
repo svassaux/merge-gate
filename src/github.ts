@@ -1,5 +1,3 @@
-import { createHash } from 'node:crypto';
-
 export interface Response<T> {
   status: number;
   data: T;
@@ -47,7 +45,8 @@ export interface Api {
   readonly owner: string;
   readonly repo: string;
   repoPath(path: string): string;
-  graphql<T>(query: string, variables: Record<string, unknown>): Promise<T>;
+  /** `once`: a write that must not be sent again when GitHub may have taken it without answering. */
+  graphql<T>(query: string, variables: Record<string, unknown>, once?: boolean): Promise<T>;
   rest<T = unknown>(method: string, path: string, body?: unknown): Promise<Response<T>>;
 }
 
@@ -73,8 +72,8 @@ export class GitHub implements Api {
     return `/repos/${this.owner}/${this.repo}${path}`;
   }
 
-  async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
-    const { data } = await this.#send<{ data?: T; errors?: { message: string }[] }>('POST', '/graphql', { query, variables });
+  async graphql<T>(query: string, variables: Record<string, unknown>, once = false): Promise<T> {
+    const { data } = await this.#send<{ data?: T; errors?: { message: string }[] }>('POST', '/graphql', { query, variables }, once ? 1 : ATTEMPTS);
     if (data.errors?.length) throw new Error(`GraphQL: ${data.errors.map((e) => e.message).join('; ')}`);
     if (!data.data) throw new Error('GraphQL: empty response');
     return data.data;
@@ -85,7 +84,7 @@ export class GitHub implements Api {
     return this.#send<T>(method, path, body);
   }
 
-  async #send<T>(method: string, path: string, body?: unknown): Promise<Response<T>> {
+  async #send<T>(method: string, path: string, body?: unknown, attempts = ATTEMPTS): Promise<Response<T>> {
     for (let attempt = 1; ; attempt++) {
       let res: globalThis.Response;
       let text: string;
@@ -105,13 +104,13 @@ export class GitHub implements Api {
         // Read under the same guard: a connection cut halfway through the body is a network failure too.
         text = await res.text();
       } catch (err) {
-        if (attempt < ATTEMPTS) {
+        if (attempt < attempts) {
           await sleep(attempt * this.#retryWaitMs);
           continue;
         }
         throw new HttpError(0, `${method} ${path}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (res.status >= 500 && attempt < ATTEMPTS) {
+      if (res.status >= 500 && attempt < attempts) {
         await sleep(attempt * this.#retryWaitMs);
         continue;
       }
@@ -128,69 +127,4 @@ export class GitHub implements Api {
       return { status: res.status, data: data as T };
     }
   }
-}
-
-export interface FileText {
-  text: string;
-  /**
-   * Whether `text` is what Git holds at that path, to the byte: not a symbolic link, for which GitHub gives the
-   * text of its target under the link's own hash, nor a file that is not UTF-8.
-   */
-  exact: boolean;
-}
-
-/** A text file at `ref` (its text `''` for an empty one), or null: absent, binary, or over the contents API's 1 MB. */
-export async function readFile(gh: Api, path: string, ref: string): Promise<FileText | null> {
-  const encoded = path.split('/').map(encodeURIComponent).join('/');
-  const res = await gh.rest<{ type?: string; encoding?: string; content?: string; sha?: string } | null>('GET', gh.repoPath(`/contents/${encoded}?ref=${ref}`));
-  if (res.status !== 200 || res.data?.type !== 'file' || res.data.encoding !== 'base64' || typeof res.data.content !== 'string') return null;
-  const text = Buffer.from(res.data.content, 'base64').toString('utf8');
-  if (text.includes('\u0000')) return null;
-  const blob = createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest('hex');
-  return { text, exact: blob === res.data.sha };
-}
-
-export async function readText(gh: Api, path: string, ref: string): Promise<string | null> {
-  return (await readFile(gh, path, ref))?.text ?? null;
-}
-
-/**
- * Every page of a REST list (`path` without a query), 30 pages at most. `missing`: why the list is not whole, null
- * when its end was read: a thirtieth page that is full does not tell whether more follow. An outage on a page after
- * the first keeps the pages read before it; one on the first throws.
- */
-export async function listAll<T>(gh: Api, path: string): Promise<{ items: T[]; missing: string | null }> {
-  const items: T[] = [];
-  for (let page = 1; page <= 30; page++) {
-    let r: Response<T[] | null>;
-    try {
-      r = await gh.rest<T[] | null>('GET', `${path}?per_page=100&page=${page}`);
-    } catch (error) {
-      if (page === 1) throw error;
-      return { items, missing: error instanceof Error ? error.message : String(error) };
-    }
-    if (r.status !== 200) return { items, missing: `page ${page} : ${r.status}` };
-    const list = r.data ?? [];
-    items.push(...list);
-    if (list.length < 100) return { items, missing: null };
-  }
-  return { items, missing: 'limite de 30 pages atteinte' };
-}
-
-/** Whether a login can write to the repository. */
-export async function canWrite(gh: Api, login: string): Promise<boolean> {
-  const response = await gh.rest<{ permission?: string }>('GET', gh.repoPath(`/collaborators/${encodeURIComponent(login)}/permission`));
-  return response.status === 200 && ['admin', 'maintain', 'write'].includes(response.data?.permission ?? '');
-}
-
-/** Runs `work` over `items`, `n` at a time. */
-export async function each<T>(items: readonly T[], n: number, work: (item: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const item = items[next++] as T;
-      await work(item);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
 }

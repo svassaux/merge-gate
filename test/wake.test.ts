@@ -3,11 +3,11 @@ import { describe, it } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { HttpError, type Api, type Response } from '../src/github.ts';
 import { LABEL } from '../src/model.ts';
-import { resolvedThreadWake, wakeGate } from '../src/wake.ts';
-import { HEAD } from './helpers.ts';
+import { wakeGate, wakeOn } from '../src/wake.ts';
+import { CODEX_SAYS, HEAD, OLD } from './helpers.ts';
 
 const EVENT = 'pull_request_review_thread';
-const WAKE = { owner: 'svassaux', repo: 'demo', number: 7, branch: 'trunk' };
+const WAKE = { owner: 'svassaux', repo: 'demo', number: 7, branch: 'trunk', answered: false };
 
 /** The webhook names the pull request and repository, not just the thread. */
 function payload() {
@@ -28,7 +28,7 @@ function payload() {
   };
 }
 
-describe('resolvedThreadWake', () => {
+describe('a resolved thread', () => {
   const cases: { name: string; event?: string; change?: (data: ReturnType<typeof payload>) => unknown; wakes: boolean }[] = [
     { name: 'wakes a labelled open pull request after resolution', wakes: true },
     { name: 'ignores an unresolved action', change: (data) => ({ ...data, action: 'unresolved' }), wakes: false },
@@ -43,21 +43,70 @@ describe('resolvedThreadWake', () => {
   for (const c of cases) {
     it(c.name, () => {
       const data = payload();
-      assert.deepEqual(resolvedThreadWake(c.event ?? EVENT, c.change ? c.change(data) : data), c.wakes ? WAKE : null);
+      assert.deepEqual(wakeOn(c.event ?? EVENT, c.change ? c.change(data) : data), c.wakes ? WAKE : null);
     });
   }
 
   it('rejects malformed payloads without throwing', () => {
     for (const data of [null, undefined, true, 7, 'resolved', [], {}, { action: 'resolved', pull_request: null }]) {
-      assert.equal(resolvedThreadWake(EVENT, data), null);
+      assert.equal(wakeOn(EVENT, data), null);
     }
     for (const number of [undefined, '7', 0, -1, 1.5, NaN, Infinity]) {
       const data = payload();
-      assert.equal(resolvedThreadWake(EVENT, { ...data, pull_request: { ...data.pull_request, number } }), null);
+      assert.equal(wakeOn(EVENT, { ...data, pull_request: { ...data.pull_request, number } }), null);
     }
     const data = payload();
-    assert.equal(resolvedThreadWake(EVENT, { ...data, pull_request: { ...data.pull_request, labels: [null, {}, LABEL] } }), null);
-    assert.equal(resolvedThreadWake(EVENT, { ...data, repository: { ...data.repository, default_branch: ' ' } }), null);
+    assert.equal(wakeOn(EVENT, { ...data, pull_request: { ...data.pull_request, labels: [null, {}, LABEL] } }), null);
+    assert.equal(wakeOn(EVENT, { ...data, repository: { ...data.repository, default_branch: ' ' } }), null);
+  });
+});
+
+/** Codex's comment on the held pull request, as GitHub's webhook delivers it. */
+const comment = (body: string) => ({
+  action: 'edited',
+  comment: { id: 5, body, user: { login: 'chatgpt-codex-connector[bot]', id: 199175422, type: 'Bot' } },
+  issue: { number: WAKE.number, state: 'open', labels: [{ name: LABEL }], pull_request: { url: 'https://api.github.com/repos/svassaux/demo/pulls/7' } },
+  repository: payload().repository,
+});
+
+describe('an answer of Codex', () => {
+  it('wakes the gate once the review ended or was refused', () => {
+    const { limit, adminLimit, noEnvironment, noAccount, error } = CODEX_SAYS;
+    for (const body of [CODEX_SAYS.completed(HEAD), CODEX_SAYS.failed(HEAD), limit, adminLimit, noEnvironment, noAccount, error]) {
+      for (const action of ['created', 'edited']) {
+        assert.deepEqual(wakeOn('issue_comment', { ...comment(body), action }), { ...WAKE, answered: true }, body.slice(0, 80));
+      }
+    }
+  });
+
+  it('wakes nothing on what is not the end of a review: the summary says it, seconds after the review itself', () => {
+    for (const body of [CODEX_SAYS.running(HEAD), CODEX_SAYS.nothing(HEAD), CODEX_SAYS.securityLimit, 'Codex Review: hello', '']) {
+      assert.equal(wakeOn('issue_comment', comment(body)), null, body.slice(0, 80));
+    }
+  });
+
+  it('wakes the gate on a pull request it already opened without it, never on its author’s draft', () => {
+    const data = comment(CODEX_SAYS.completed(HEAD));
+    const on = (draft?: boolean) => wakeOn('issue_comment', { ...data, issue: { ...data.issue, labels: [], draft } });
+    assert.deepEqual(on(false), { ...WAKE, answered: true });
+    assert.equal(on(true), null);
+    assert.deepEqual(on(), { ...WAKE, answered: true }, 'unsaid, wakeGate reads it live');
+  });
+
+  it('wakes nothing for anyone else’s words, nor for a pull request the gate does not hold', () => {
+    const real = comment(CODEX_SAYS.completed(OLD));
+    for (const change of [
+      { action: 'deleted' },
+      { comment: { ...real.comment, user: { login: 'chatgpt-codex-connector', type: 'User' } } },
+      { comment: { ...real.comment, user: { login: 'chatgpt-codex-connector[bot]', type: 'User' } } },
+      { comment: { ...real.comment, user: { login: 'mallory[bot]', type: 'Bot' } } },
+      { comment: null },
+      { issue: { ...real.issue, labels: [], draft: true } },
+      { issue: { ...real.issue, state: 'closed' } },
+      { issue: { ...real.issue, pull_request: undefined } },
+    ]) {
+      assert.equal(wakeOn('issue_comment', { ...real, ...change }), null, JSON.stringify(change));
+    }
   });
 });
 
@@ -75,6 +124,7 @@ class FakeGitHub implements Api {
   state = 'OPEN';
   secondState: string | undefined;
   labels = [{ name: LABEL }];
+  isDraft = true;
   successfulReads = 0;
 
   constructor(secondResolved = true, status: number | (number | Error)[] = 204, failure?: 'graphql' | 'rest') {
@@ -116,6 +166,7 @@ class FakeGitHub implements Api {
       repository: {
         pullRequest: {
           state: second ? this.secondState ?? this.state : this.state,
+          isDraft: this.isDraft,
           labels: { nodes: this.labels },
           reviewThreads: {
             nodes: second ? [{ isResolved: this.secondResolved }] : this.firstNodes,
@@ -148,6 +199,26 @@ describe('wakeGate', () => {
     }]);
     assert.equal(logs.length, 1);
     assert.match(logs[0]!, /dispatched/);
+  });
+
+  it('dispatches on Codex’s answer whatever the threads say: those it opened are what the gate must see', async () => {
+    const gh = new FakeGitHub(false);
+    assert.equal(await wakeGate(gh, { ...WAKE, answered: true }, () => undefined), 'dispatched');
+    assert.equal(gh.reads.length, 1, 'still open and held, read once');
+    assert.equal(gh.posts.length, 1);
+  });
+
+  it('dispatches Codex’s late answer on a pull request opened without it, not on an unlabelled draft', async () => {
+    for (const [isDraft, outcome] of [[false, 'dispatched'], [true, 'skipped']] as const) {
+      const gh = new FakeGitHub(false);
+      gh.labels = [];
+      gh.isDraft = isDraft;
+      assert.equal(await wakeGate(gh, { ...WAKE, answered: true }, () => undefined), outcome);
+    }
+    const opened = new FakeGitHub();
+    opened.labels = [];
+    opened.isDraft = false;
+    assert.equal(await wakeGate(opened, WAKE, () => undefined), 'skipped', 'a resolved thread alone reopens nothing');
   });
 
   it('does not dispatch when the second page has an unresolved thread', async () => {

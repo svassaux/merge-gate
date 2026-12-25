@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { parseQuota, parseSnapshot, type RawPullRequest } from '../src/snapshot.ts';
+import { parseQuota, parseSnapshot, SNAPSHOT_QUERY, type RawPullRequest } from '../src/snapshot.ts';
 import { ciVerdict, reviewState } from '../src/verdict.ts';
-import { cfg } from './helpers.ts';
+import { CODEX, CODEX_SAYS, cfg, OLD } from './helpers.ts';
 
 /** Real answers to the gate's query, recorded with scripts/record-fixture.ts. */
 const fixture = (name: string) =>
@@ -92,7 +92,7 @@ describe('the gate’s own marks', () => {
       { id: 'IC_b', author: gate, body: `<!-- merge-gate:unreviewed head=${head} reason=timeout -->\n**Pas de revue**` },
       { id: 'IC_a', author: gate, body: `Quoting <!-- merge-gate:unreviewed head=${head} reason=quota --> is not a note` },
     );
-    assert.deepEqual(parseSnapshot(raw, 'svassaux').note, { id: 'IC_b', head, reason: 'timeout', lovable: null, later: false });
+    assert.deepEqual(parseSnapshot(raw, 'svassaux').note, { id: 'IC_b', head, reason: 'timeout', codex: null, later: false });
     // Anyone may comment on a public pull request: the same note from someone else is no note.
     const forged = structuredClone(base);
     forged.comments.nodes.push({ id: 'IC_c', author: { __typename: 'User', login: 'someone' }, body: `<!-- merge-gate:unreviewed head=${head} reason=quota later=1 -->` });
@@ -158,6 +158,17 @@ describe('the gate’s own marks', () => {
     assert.deepEqual(parseSnapshot(raw, 'svassaux').lovableReview, { commit: head, submittedAt: '2026-11-19T11:00:00Z' });
   });
 
+  it('reads a note written in Lovable’s days as one Codex has no part in, and its own since', () => {
+    const raw = fixture('garmlink-77');
+    const head = raw.headRefOid;
+    const read = (fields: string) => {
+      raw.comments.nodes = [{ id: 'IC_n', author: { __typename: 'User', login: 'svassaux' }, body: `<!-- merge-gate:unreviewed head=${head} reason=quota${fields} -->` }];
+      return parseSnapshot(raw, 'svassaux').note;
+    };
+    assert.deepEqual(read(' lovable=credits later=1'), { id: 'IC_n', head, reason: 'quota', codex: null, later: true });
+    assert.deepEqual(read(' codex=limit'), { id: 'IC_n', head, reason: 'quota', codex: 'limit', later: false });
+  });
+
   it('knows when its label was put on', () => {
     const raw = structuredClone(base);
     raw.labels.nodes.push({ name: 'merge-gate' });
@@ -219,6 +230,94 @@ describe('the gate’s own marks', () => {
     assert.equal(ciVerdict(parseSnapshot(raw).checks, cfg).state, 'green');
     nodes.push({ __typename: 'StatusContext', context: 'garmlink - api', state: 'ERROR', description: 'Build failed', createdAt: '2026-10-02T11:01:00Z' });
     assert.equal(ciVerdict(parseSnapshot(raw).checks, cfg).state, 'red');
+  });
+});
+
+describe('what Codex answered', () => {
+  const raw = fixture('garmlink-77');
+  const head = raw.headRefOid;
+  const at = (min: number) => `2026-12-25T12:${String(min).padStart(2, '0')}:00Z`;
+  const ask = (min = 10, commit = head, over = {}) => ({ id: 'IC_ask', author: { __typename: 'User', login: 'svassaux' }, body: `@codex review\n\n<!-- merge-gate:codex-asked head=${commit} reason=overage -->`, createdAt: at(min), ...over });
+  const says = (body: string, min = 12, over = {}) => ({ id: 'IC_codex', author: CODEX, body, createdAt: at(min), ...over });
+  const read = (comments: ReturnType<typeof says>[], reviews: NonNullable<RawPullRequest['gateReviews']>['nodes'] = []) =>
+    parseSnapshot({ ...raw, comments: { ...raw.comments, nodes: comments }, gateReviews: { nodes: reviews } }, 'svassaux');
+  const review = (commit: string, over = {}) => ({ author: CODEX, body: CODEX_SAYS.findings(commit), submittedAt: at(12), commit: { oid: commit }, ...over });
+
+  it('a review with remarks, or a comment saying it found none: the review of the head it names', () => {
+    assert.deepEqual(read([ask()], [review(head)]).codexReview, { commit: head, submittedAt: at(12) });
+    assert.deepEqual(read([ask(), says(CODEX_SAYS.nothing(head))]).codexReview, { commit: head, submittedAt: at(12) });
+  });
+
+  it('of an earlier version: that version’s, and this head’s wins over a newer one', () => {
+    assert.equal(read([ask(), says(CODEX_SAYS.nothing(OLD))]).codexReview?.commit, OLD.slice(0, 10));
+    assert.equal(read([ask(), says(CODEX_SAYS.nothing(OLD), 14)], [review(head)]).codexReview?.commit, head);
+  });
+
+  it('no review in its summary, nor in an answer it writes in a thread', () => {
+    assert.equal(read([ask(), says(CODEX_SAYS.completed(head))], [review(head, { body: 'Good catch, fixed.' })]).codexReview, null);
+  });
+
+  it('no review in a stranger’s words, a user of the same name’s, or its own once edited by another', () => {
+    for (const over of [{ author: { __typename: 'User', login: 'mallory' } }, { author: { ...CODEX, __typename: 'User' } }, { editor: { login: 'mallory' } }]) {
+      const s = read([ask(), says(CODEX_SAYS.nothing(head), 12, over), says(CODEX_SAYS.limit, 12, over)], [review(head, over)]);
+      assert.equal(s.codexReview, null, JSON.stringify(over));
+      assert.equal(s.codexRequest?.failure, null, JSON.stringify(over));
+    }
+  });
+
+  it('a refusal, whichever its words, when it follows the request', () => {
+    for (const [body, failure] of [
+      [CODEX_SAYS.limit, 'limit'],
+      [CODEX_SAYS.adminLimit, 'limit'],
+      [CODEX_SAYS.noEnvironment, 'refused'],
+      [CODEX_SAYS.noAccount, 'refused'],
+      [CODEX_SAYS.error, 'error'],
+      [CODEX_SAYS.failed(head), 'error'],
+      [CODEX_SAYS.failed(OLD), null],
+      [CODEX_SAYS.running(head), null],
+      [CODEX_SAYS.securityLimit, null],
+    ] as const) {
+      assert.deepEqual(read([ask(), says(body)]).codexRequest, { reason: 'overage', askedAt: at(10), failure }, body.slice(0, 80));
+      assert.equal(read([says(body, 8), ask()]).codexRequest?.failure, null, 'one written before the request answers another');
+    }
+    assert.equal(read([ask(), says(CODEX_SAYS.limit), says(CODEX_SAYS.failed(head), 13)]).codexRequest?.failure, 'limit', 'the words outrank the bare state');
+    assert.equal(read([says(CODEX_SAYS.failed(head), 8, { updatedAt: at(13) }), ask()]).codexRequest?.failure, 'error', 'a summary counts from its last edit');
+  });
+
+  it('not a refusal that may answer somebody else, nor one its summary contradicts', () => {
+    const mallory = (min: number) => says('@codex review', min, { author: { __typename: 'User', login: 'mallory' } });
+    for (const body of [CODEX_SAYS.noAccount, CODEX_SAYS.limit, CODEX_SAYS.error]) {
+      assert.equal(read([ask(), mallory(11), says(body, 12)]).codexRequest?.failure, null, 'called after the gate');
+      assert.equal(read([mallory(9), ask(), says(body, 12)]).codexRequest?.failure, null, 'called just before it');
+      assert.notEqual(read([ask(), says(body, 12), mallory(13)]).codexRequest?.failure, null, 'called once Codex had answered');
+      for (const state of [CODEX_SAYS.running(head), CODEX_SAYS.completed(head)]) {
+        assert.equal(read([ask(), says(state, 11), says(body, 12)]).codexRequest?.failure, null, 'at work on this head since');
+      }
+    }
+    assert.equal(read([says(CODEX_SAYS.limit, 8, { updatedAt: at(13) }), ask()]).codexRequest?.failure, null, 'an old one touched since');
+    assert.equal(read([ask(), says('The fix covers usage limits for code reviews.')]).codexRequest?.failure, null, 'its own prose on limits');
+  });
+
+  it('no whole review of a head it left remarks on before failing', () => {
+    const failed = says(CODEX_SAYS.failed(head), 11, { updatedAt: at(13) });
+    assert.equal(read([ask(), failed], [review(head)]).codexReview, null);
+    assert.equal(read([ask(), failed], [review(OLD)]).codexReview?.commit, OLD, 'an earlier version keeps its own');
+    const failedBefore = says(CODEX_SAYS.failed(OLD), 11, { updatedAt: at(13) });
+    assert.equal(read([failedBefore, ask()], [review(OLD)]).codexReview, null, 'a review cut short on an earlier version is no review of it');
+    assert.equal(read([says(CODEX_SAYS.nothing(OLD), 11), failedBefore, ask()]).codexReview, null, 'nor its comment, which names the commit short');
+    assert.equal(read([ask(), failed], [review(head, { submittedAt: at(14) })]).codexReview?.commit, head, 'asked again by hand since');
+  });
+
+  it('reads who edited a review: without it, a rewritten one would count', () => {
+    assert.equal(SNAPSHOT_QUERY.match(/reviews\((?:first|last):100,states:\[COMMENTED\]\)\{nodes\{author\{__typename login\} editor\{login\}/g)?.length, 2);
+  });
+
+  it('only to a request the gate wrote, on this head', () => {
+    assert.equal(read([says(CODEX_SAYS.limit)]).codexRequest, null);
+    assert.equal(read([ask(10, OLD)]).codexRequest, null);
+    assert.equal(read([ask(10, head, { author: { __typename: 'User', login: 'mallory' } })]).codexRequest, null);
+    assert.equal(read([ask(10, head, { editor: { login: 'mallory' } })]).codexRequest, null);
+    assert.equal(read([ask(10, head, { body: '@codex review' })]).codexRequest, null);
   });
 });
 

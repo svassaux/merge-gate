@@ -17,7 +17,6 @@ export class AppAuth {
   readonly #privateKeyPem: string;
   readonly #apiUrl: string;
   readonly #tokens = new Map<number, { token: string; expiresAt: number }>();
-  #login: string | null = null;
 
   constructor(appId: string, privateKeyPem: string, apiUrl = 'https://api.github.com') {
     this.#appId = appId;
@@ -29,22 +28,13 @@ export class AppAuth {
     const installation = await this.#request<{ id: number }>('GET', `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/installation`);
     if (!Number.isSafeInteger(installation.id) || installation.id <= 0) throw new Error('GitHub App: invalid installation id');
     const cached = this.#tokens.get(installation.id);
-    // A review may run 20 minutes before it posts with this token (an installation token lives 60):
-    // reuse one only while it has 30 minutes left.
-    if (cached && Date.now() < cached.expiresAt - 30 * 60_000) return cached.token;
+    // A wake lasts seconds; an installation token lives 60 minutes.
+    if (cached && Date.now() < cached.expiresAt - 5 * 60_000) return cached.token;
     const result = await this.#request<{ token: string; expires_at: string }>('POST', `/app/installations/${installation.id}/access_tokens`);
     const expiresAt = Date.parse(result.expires_at);
     if (!result.token || !Number.isFinite(expiresAt)) throw new Error('GitHub App: invalid installation token response');
     this.#tokens.set(installation.id, { token: result.token, expiresAt });
     return result.token;
-  }
-
-  async appLogin(): Promise<string> {
-    if (this.#login) return this.#login;
-    const app = await this.#request<{ slug: string }>('GET', '/app');
-    if (!app.slug) throw new Error('GitHub App: response has no slug');
-    this.#login = `${app.slug}[bot]`;
-    return this.#login;
   }
 
   async #request<T>(method: string, path: string): Promise<T> {

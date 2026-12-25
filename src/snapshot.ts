@@ -1,14 +1,19 @@
 import type { Api } from './github.ts';
+import { CODEX_READ, CODEX_RECEIPT, codexRefusal, codexState } from './codex.ts';
 import {
-  APP_FAILED_MARK,
+  CODEX_ASK,
+  CODEX_ASK_MARK,
+  CODEX_LOGIN,
   CONTEXT,
   COPILOT_LOGIN,
   LABEL,
   LOCAL_MARK,
+  LOVABLE_LOGIN,
   LOVABLE_MARK,
   NOTE_MARK,
   type Check,
-  type LovableFailure,
+  type CodexFailure,
+  type CodexRequest,
   type Note,
   type Quota,
   type Snapshot,
@@ -24,13 +29,13 @@ export const SNAPSHOT_QUERY = `query($owner:String!,$name:String!,$number:Int!){
       labels(first:50){nodes{name}}
       reviewRequests(first:30){nodes{requestedReviewer{__typename ... on Bot{login}}}}
       reviews(last:50,author:"${COPILOT_LOGIN}[bot]",states:[COMMENTED,APPROVED,CHANGES_REQUESTED]){nodes{submittedAt commit{oid} comments{totalCount}}}
-      gateReviews:reviews(first:100,states:[COMMENTED]){nodes{author{__typename login} body submittedAt commit{oid}}}
-      lateGateReviews:reviews(last:100,states:[COMMENTED]){nodes{author{__typename login} body submittedAt commit{oid}}}
+      gateReviews:reviews(first:100,states:[COMMENTED]){nodes{author{__typename login} editor{login} body submittedAt commit{oid}}}
+      lateGateReviews:reviews(last:100,states:[COMMENTED]){nodes{author{__typename login} editor{login} body submittedAt commit{oid}}}
       reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{isResolved}}
       timelineItems(last:100,itemTypes:[REVIEW_REQUESTED_EVENT,LABELED_EVENT]){nodes{__typename
         ... on ReviewRequestedEvent{createdAt requestedReviewer{__typename ... on Bot{login}}}
         ... on LabeledEvent{createdAt label{name}}}}
-      comments(last:100){nodes{id url body editor{login} author{__typename login}}}
+      comments(last:100){nodes{id url body createdAt updatedAt editor{login} author{__typename login}}}
       commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{__typename
         ... on CheckRun{name status conclusion startedAt completedAt checkSuite{conclusion workflowRun{databaseId workflow{databaseId name}}}}
         ... on StatusContext{context state description createdAt}}}}}}}
@@ -79,7 +84,18 @@ type Context =
     }
   | { __typename: 'StatusContext'; context: string; state: string; description: string | null; createdAt: string };
 
-type GateReview = { author?: { __typename?: string; login: string } | null; body: string; submittedAt: string | null; commit: { oid: string } | null };
+interface Comment {
+  id: string;
+  url?: string;
+  body: string;
+  /** Absent from the fixtures recorded before the gate read them. */
+  createdAt?: string;
+  updatedAt?: string;
+  editor?: { login: string } | null;
+  author?: { __typename?: string; login: string } | null;
+}
+
+type GateReview = { author?: Comment['author']; editor?: Comment['editor']; body: string; submittedAt: string | null; commit: { oid: string } | null };
 
 export interface RawPullRequest {
   id: string;
@@ -93,12 +109,10 @@ export interface RawPullRequest {
   reviewRequests: Page<{ requestedReviewer: Reviewer }>;
   reviews: Page<{ submittedAt: string | null; commit: { oid: string } | null; comments: { totalCount: number } }>;
   /**
-   * The first and the last hundred `COMMENTED` reviews, where the relay's is looked for. Each answer to a
-   * thread is such a review: the relay's (one per version it read, plus a continuation where one left files
-   * unread) is among the first on most pull requests, and
-   * among the last on one with a long discussion before it — missed only on a pull request with more than
-   * two hundred such reviews, where it sits past the first hundred and before the last. Absent from the
-   * fixtures recorded before it existed.
+   * The first and the last hundred `COMMENTED` reviews, where Codex's and the former relay's are looked for.
+   * Each answer to a thread is such a review: one is missed only on a pull request with more than two hundred
+   * of them, where it sits past the first hundred and before the last. Absent from the fixtures recorded
+   * before the gate read them.
    */
   gateReviews?: Page<GateReview>;
   lateGateReviews?: Page<GateReview>;
@@ -109,7 +123,7 @@ export interface RawPullRequest {
     requestedReviewer?: Reviewer;
     label?: { name: string } | null;
   }>;
-  comments: Page<{ id: string; url?: string; body: string; editor?: { login: string } | null; author?: { __typename?: string; login: string } | null }>;
+  comments: Page<Comment>;
   commits: Page<{ commit: { oid: string; statusCheckRollup: { contexts: Page<Context> } | null } }>;
 }
 
@@ -180,8 +194,9 @@ function toCheck(c: Context, superseded: ReadonlySet<number>): Check {
   return { ...of, name: c.name, state, at };
 }
 
-const NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=(credits|token|unavailable))?(?: later=(1))?/;
-const APP_FAILED_FIELDS = /^<!-- lovable-reviewer:failed head=([0-9a-f]{40}) failure=(credits|token|unavailable) -->/;
+/** `lovable=`: written before Codex took the relay's place; Codex has not tried that head. */
+const NOTE_FIELDS = /head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout)(?: lovable=[a-z]+)?(?: codex=(limit|refused|error|timeout))?(?: later=(1))?/;
+const ASK_FIELDS = new RegExp(`^${CODEX_ASK}\\s+${CODEX_ASK_MARK} head=([0-9a-f]{40}) reason=(quota|overage|refused|ignored|timeout) -->\\s*$`);
 
 /** The whole first line: one that only starts like the mark confirms nothing. */
 const LOCAL_FIELDS = new RegExp(`^${LOCAL_MARK} head=([0-9a-f]{40}) -->[ \\t]*(?:\\r?\\n|$)`);
@@ -189,20 +204,90 @@ const LOCAL_FIELDS = new RegExp(`^${LOCAL_MARK} head=([0-9a-f]{40}) -->[ \\t]*(?
 function toNote(comment: { id: string; body: string }): Note | null {
   if (!comment.body.startsWith(NOTE_MARK)) return null;
   const m = NOTE_FIELDS.exec(comment.body);
-  return m?.[1] && m[2] ? { id: comment.id, head: m[1], reason: m[2] as Unreviewed, lovable: (m[3] as LovableFailure | undefined) ?? null, later: m[4] === '1' } : null;
+  return m?.[1] && m[2] ? { id: comment.id, head: m[1], reason: m[2] as Unreviewed, codex: (m[3] as CodexFailure | undefined) ?? null, later: m[4] === '1' } : null;
+}
+
+/** Codex's own words: anyone may write the same comment, and whoever has write access may edit Codex's. */
+const isCodex = (c: { author?: Comment['author']; editor?: Comment['editor'] }) =>
+  c.author?.__typename === 'Bot' && c.author.login === CODEX_LOGIN && (c.editor?.login ?? CODEX_LOGIN) === CODEX_LOGIN;
+
+/** What Codex's summary says of its review of `head` (its first characters are enough), and since when. */
+function codexSummary(comments: readonly Comment[], head: string): { status: string; at: string } | null {
+  return (
+    comments
+      .filter(isCodex)
+      .map((c) => ({ state: codexState(c.body), at: c.updatedAt ?? c.createdAt ?? '' }))
+      .filter((c) => c.state?.commit?.startsWith(head))
+      .map((c) => ({ status: c.state!.status, at: c.at }))
+      .at(-1) ?? null
+  );
+}
+
+/** Someone else calling Codex this long before the gate may still be the one a refusal answers. */
+const STRANGER_MS = 10 * 60_000;
+
+/**
+ * The gate's request on `head`, the last when there are several, and Codex's refusal since. A refusal names no
+ * commit nor whom it answers, so its words count only when written after the request, with nobody else's call to
+ * Codex they could answer, and while Codex's summary does not show it at work on this head. They outrank the bare
+ * `failed` of that summary, which says nothing of the limit.
+ */
+function codexRequest(comments: readonly Comment[], viewer: string, head: string): CodexRequest | null {
+  const asked = comments
+    .filter((c) => !!viewer && c.author?.login === viewer && (c.editor?.login ?? viewer) === viewer && c.createdAt)
+    .map((c) => ({ at: c.createdAt as string, fields: ASK_FIELDS.exec(c.body) }))
+    .filter((c) => c.fields?.[1] === head)
+    .at(-1);
+  if (!asked?.fields) return null;
+  const summary = codexSummary(comments, head);
+  const current = summary && summary.at >= asked.at ? summary.status : null;
+  const strangers = comments
+    .filter((c) => c.author?.login !== viewer && !isCodex(c) && /@codex\b/i.test(c.body) && c.createdAt)
+    .map((c) => Date.parse(c.createdAt!))
+    .filter((at) => at >= Date.parse(asked.at) - STRANGER_MS);
+  const words =
+    current === null || current === 'failed'
+      ? comments
+          .filter((c) => isCodex(c) && !codexState(c.body) && (c.createdAt ?? '') >= asked.at)
+          .filter((c) => !strangers.some((at) => at <= Date.parse(c.createdAt!)))
+          .map((c) => codexRefusal(c.body))
+          .filter((f) => f !== null)
+      : [];
+  const failure = words.find((f) => f !== 'error') ?? words.at(-1) ?? (current === 'failed' ? 'error' : null);
+  return { reason: asked.fields[2] as Unreviewed, askedAt: asked.at, failure };
+}
+
+/**
+ * Codex's review of `head`, else its newest: a review whose threads hold what it found, or a comment when it
+ * found nothing. Only what opens with its receipt: an answer it writes in a thread is a review for GitHub too.
+ * What it left on a version before its summary said that review failed is no whole review.
+ */
+function codexReview(reviews: readonly GateReview[], comments: readonly Comment[], head: string): Snapshot['codexReview'] {
+  const found = reviews
+    .filter((r) => isCodex(r) && r.body.startsWith(CODEX_RECEIPT) && r.commit && r.submittedAt)
+    .map((r) => ({ commit: r.commit!.oid, submittedAt: r.submittedAt! }));
+  for (const c of comments) {
+    const read = isCodex(c) && c.body.startsWith(CODEX_RECEIPT) ? CODEX_READ.exec(c.body)?.[1] : undefined;
+    if (read) found.push({ commit: head.startsWith(read) ? head : read, submittedAt: c.createdAt ?? '' });
+  }
+  found.sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
+  const whole = found.filter((r) => {
+    const summary = codexSummary(comments, r.commit);
+    return summary?.status !== 'failed' || r.submittedAt > summary.at;
+  });
+  return whole.findLast((r) => r.commit === head) ?? whole.at(-1) ?? null;
 }
 
 const isCopilot = (r: Reviewer | undefined) => r?.__typename === 'Bot' && r.login === COPILOT_LOGIN;
 
 /**
  * The pull request as the gate sees it. `unresolvedThreads` counts the first page; `readSnapshot` adds the rest.
- * The relay's review starts with LOVABLE_MARK, has commit and submittedAt, and is posted by `viewer`,
- * the gate token's owner, or by the Bot with non-empty `app` login (GraphQL omits [bot]).
- * App failures come only from that Bot's strict marker on the current head, last matching comment wins.
- * A note, and the confirmation of a local review, count only when `viewer` wrote them: anyone may comment on
- * a public pull request.
+ * A review of the former Lovable relay starts with LOVABLE_MARK, and was posted by `viewer`, the gate token's
+ * owner, or by its app (GraphQL omits [bot]).
+ * A note, a request to Codex, and the confirmation of a local review, count only when `viewer` wrote them:
+ * anyone may comment on a public pull request.
  */
-export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapshot {
+export function parseSnapshot(pr: RawPullRequest, viewer = ''): Snapshot {
   const timeline = present(pr.timelineItems.nodes);
   const latest = (times: (string | undefined)[]) => times.filter((t): t is string => !!t).sort().at(-1) ?? null;
   const commit = present(pr.commits.nodes)[0]?.commit;
@@ -213,19 +298,11 @@ export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapsh
   const notes = comments.filter((c) => !!viewer && c.author?.login === viewer).map(toNote).filter((n): n is Note => n !== null);
   // Anyone with write access may edit another's comment: an edit by someone else voids the confirmation.
   const local = comments.filter((c) => !!viewer && c.author?.login === viewer && (c.editor?.login ?? viewer) === viewer && LOCAL_FIELDS.exec(c.body)?.[1] === pr.headRefOid).at(-1);
-  let appFailure: LovableFailure | null = null;
-  if (app) {
-    for (const c of comments) {
-      if (c.author?.__typename !== 'Bot' || c.author.login !== app || !c.body.startsWith(APP_FAILED_MARK)) continue;
-      const m = APP_FAILED_FIELDS.exec(c.body);
-      if (m?.[1] === pr.headRefOid && m[2]) appFailure = m[2] as LovableFailure;
-    }
-  }
-  // The relay reviews each version Copilot cannot: the review of this head when there is one, else the newest.
-  const relayed = present([...(pr.gateReviews?.nodes ?? []), ...(pr.lateGateReviews?.nodes ?? [])])
+  const reviews = present([...(pr.gateReviews?.nodes ?? []), ...(pr.lateGateReviews?.nodes ?? [])]);
+  const relayed = reviews
     .filter(
       (r) =>
-        ((!!viewer && r.author?.login === viewer) || (!!app && r.author?.__typename === 'Bot' && r.author.login === app)) &&
+        ((!!viewer && r.author?.login === viewer) || (r.author?.__typename === 'Bot' && r.author.login === LOVABLE_LOGIN)) &&
         r.body.startsWith(LOVABLE_MARK) && r.commit && r.submittedAt,
     )
     .sort((a, b) => a.submittedAt!.localeCompare(b.submittedAt!));
@@ -246,10 +323,11 @@ export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapsh
       .filter((r) => r.submittedAt && r.commit)
       .map((r) => ({ commit: r.commit!.oid, submittedAt: r.submittedAt!, comments: r.comments.totalCount }))
       .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)),
+    codexReview: codexReview(reviews, comments, pr.headRefOid),
+    codexRequest: codexRequest(comments, viewer, pr.headRefOid),
     lovableReview: lovable ? { commit: lovable.commit!.oid, submittedAt: lovable.submittedAt! } : null,
     localReview: local ? { url: local.url ?? '' } : null,
     body: pr.body ?? '',
-    appFailure,
     unresolvedThreads: present(pr.reviewThreads.nodes).filter((t) => !t.isResolved).length,
     checks: contexts.map((c) => toCheck(c, superseded)),
     gateStatus:
@@ -258,12 +336,12 @@ export function parseSnapshot(pr: RawPullRequest, viewer = '', app = ''): Snapsh
   };
 }
 
-export async function readSnapshot(gh: Api, number: number, app = ''): Promise<Snapshot | null> {
+export async function readSnapshot(gh: Api, number: number): Promise<Snapshot | null> {
   const vars = { owner: gh.owner, name: gh.repo, number };
   const data = await gh.graphql<{ viewer?: { login: string }; repository: { pullRequest: RawPullRequest | null } }>(SNAPSHOT_QUERY, vars);
   const pr = data.repository.pullRequest;
   if (!pr) return null;
-  const snapshot = parseSnapshot(pr, data.viewer?.login, app);
+  const snapshot = parseSnapshot(pr, data.viewer?.login);
   let page = pr.reviewThreads.pageInfo;
   while (page.hasNextPage && page.endCursor) {
     const more = await gh.graphql<{ repository: { pullRequest: { reviewThreads: Threads } } }>(THREADS_QUERY, {
